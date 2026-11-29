@@ -1,0 +1,1942 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AppWindow,
+  Archive,
+  ArrowUp,
+  Calendar,
+  Check,
+  CheckSquare,
+  ChevronDown,
+  Command,
+  Copy,
+  ExternalLink,
+  FileCode,
+  FileSpreadsheet,
+  FileText,
+  FolderGit2,
+  GitBranch,
+  Globe,
+  HardDrive,
+  Image as ImageIcon,
+  KeyRound,
+  Loader2,
+  Lock,
+  Mail,
+  MessageSquare,
+  PanelLeftOpen,
+  PanelRightOpen,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Settings,
+  Sheet,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  Upload,
+  Wrench,
+  X,
+} from 'lucide-react';
+import {
+  PROVIDERS,
+  STARTER_PROMPTS,
+  SYSTEM_PROMPT_PRESETS,
+  TOOL_MODES,
+} from '../constants/providers';
+import { downloadBlob, exportWorkspaceBundleZip } from '../services/fileGenerator';
+import {
+  backupChatHistoryToDrive,
+  fetchWorkspaceContextSummary,
+  getInMemoryDriveToken,
+  readGoogleDoc,
+  readGoogleSheet,
+  uploadFileToDriveFolder,
+} from '../services/googleDriveService';
+import { streamWithAutoFailover } from '../services/llmRouter';
+import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import type { Attachment, ChatMessage, ProviderId, ToolModeId } from '../types';
+import {
+  calculateTokenBudget,
+  estimateTokens,
+  formatCompactTokens,
+} from '../utils/contextGuard';
+import { formatBytes, parseUploadedFile } from '../utils/fileParser';
+import { ArtifactPanel } from './ArtifactPanel';
+import { MarkdownRenderer } from './MarkdownRenderer';
+import { Sidebar } from './Sidebar';
+
+interface ChatWorkspaceProps {
+  onGoogleSignIn: () => Promise<void>;
+  onSignOut: () => Promise<void>;
+}
+
+function getToolIcon(id: ToolModeId) {
+  switch (id) {
+    case 'create-app':
+      return AppWindow;
+    case 'create-website':
+      return Globe;
+    case 'analyze-files':
+      return FileCode;
+    case 'spreadsheet':
+      return Sheet;
+    case 'write-document':
+      return FileText;
+    default:
+      return Sparkles;
+  }
+}
+
+export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
+  onGoogleSignIn,
+  onSignOut,
+}) => {
+  const user = useWorkspaceStore((s) => s.user);
+  const serverOwnerAuthorized = useWorkspaceStore((s) => s.serverOwnerAuthorized);
+  const chats = useWorkspaceStore((s) => s.chats);
+  const activeChatId = useWorkspaceStore((s) => s.activeChatId);
+  const artifacts = useWorkspaceStore((s) => s.artifacts);
+  const activeArtifactId = useWorkspaceStore((s) => s.activeArtifactId);
+  const sidebarOpen = useWorkspaceStore((s) => s.sidebarOpen);
+  const isStreaming = useWorkspaceStore((s) => s.isStreaming);
+  const priorityOrder = useWorkspaceStore((s) => s.priorityOrder);
+  const decryptedKeys = useWorkspaceStore((s) => s.decryptedKeys);
+  const storedKeys = useWorkspaceStore((s) => s.storedKeys);
+  const customEndpoints = useWorkspaceStore((s) => s.customEndpoints);
+  const decryptedCustomKeys = useWorkspaceStore((s) => s.decryptedCustomKeys);
+  const selectedModelsByProvider = useWorkspaceStore((s) => s.selectedModelsByProvider);
+  const driveFolders = useWorkspaceStore((s) => s.driveFolders);
+  const integrations = useWorkspaceStore((s) => s.integrations);
+  const workspaceTokenAllowance = useWorkspaceStore((s) => s.workspaceTokenAllowance);
+  const workspaceTokensUsed = useWorkspaceStore((s) => s.workspaceTokensUsed);
+
+  const setSidebarOpen = useWorkspaceStore((s) => s.setSidebarOpen);
+  const setActiveArtifactId = useWorkspaceStore((s) => s.setActiveArtifactId);
+  const setApiKeyModalOpen = useWorkspaceStore((s) => s.setApiKeyModalOpen);
+  const setDriveModalOpen = useWorkspaceStore((s) => s.setDriveModalOpen);
+  const setSettingsModalOpen = useWorkspaceStore((s) => s.setSettingsModalOpen);
+  const createNewChat = useWorkspaceStore((s) => s.createNewChat);
+  const selectChat = useWorkspaceStore((s) => s.selectChat);
+  const updateChatDraft = useWorkspaceStore((s) => s.updateChatDraft);
+  const updateChatPreset = useWorkspaceStore((s) => s.updateChatPreset);
+  const updateChatToolMode = useWorkspaceStore((s) => s.updateChatToolMode);
+  const updateChatMode = useWorkspaceStore((s) => s.updateChatMode);
+  const setChatGenerationParams = useWorkspaceStore((s) => s.setChatGenerationParams);
+  const forkChatAtMessage = useWorkspaceStore((s) => s.forkChatAtMessage);
+  const truncateChatFromMessage = useWorkspaceStore((s) => s.truncateChatFromMessage);
+  const appendMessage = useWorkspaceStore((s) => s.appendMessage);
+  const updateMessageContent = useWorkspaceStore((s) => s.updateMessageContent);
+  const syncArtifactsFromMessage = useWorkspaceStore((s) => s.syncArtifactsFromMessage);
+  const updateChatDriveBackup = useWorkspaceStore((s) => s.updateChatDriveBackup);
+  const setDriveSyncStatus = useWorkspaceStore((s) => s.setDriveSyncStatus);
+  const setIsStreaming = useWorkspaceStore((s) => s.setIsStreaming);
+  const recordProviderTokenUsage = useWorkspaceStore((s) => s.recordProviderTokenUsage);
+
+  const activeChat = useMemo(
+    () => chats.find((c) => c.id === activeChatId) ?? chats[0],
+    [chats, activeChatId]
+  );
+
+  const activePreset = useMemo(
+    () =>
+      SYSTEM_PROMPT_PRESETS.find((p) => p.id === activeChat.presetId) ??
+      SYSTEM_PROMPT_PRESETS[0],
+    [activeChat.presetId]
+  );
+
+  const activeToolMode = useMemo(
+    () =>
+      TOOL_MODES.find((t) => t.id === (activeChat.toolMode || 'general')) ??
+      TOOL_MODES[0],
+    [activeChat.toolMode]
+  );
+
+  const chatArtifacts = useMemo(
+    () => Object.values(artifacts).filter((a) => a.chatId === activeChat.id),
+    [artifacts, activeChat.id]
+  );
+
+  const activeArtifact = activeArtifactId ? artifacts[activeArtifactId] : null;
+
+  const [pendingAttachments, setPendingAttachments] = useState<Attachment[]>([]);
+  const [isParsingFiles, setIsParsingFiles] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+
+  // Gemini-style '+' menu, Tools menu, Generation Params & Command Palette state
+  const [activePopover, setActivePopover] = useState<'attach' | 'tools' | 'params' | null>(null);
+  const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
+  const [commandQuery, setCommandQuery] = useState('');
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [googleUrlInput, setGoogleUrlInput] = useState('');
+  const [showGoogleImportRow, setShowGoogleImportRow] = useState<'doc' | 'sheet' | null>(null);
+  const [githubRepoInput, setGithubRepoInput] = useState('');
+  const [githubPathInput, setGithubPathInput] = useState('README.md');
+  const [showGithubRow, setShowGithubRow] = useState(false);
+  const [isImportingSource, setIsImportingSource] = useState(false);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (activeChat.messages.length > 0) {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [activeChat.messages.length, isStreaming]);
+
+  useEffect(() => {
+    const handleResize = () => {
+      if (window.innerWidth < 1024) {
+        setSidebarOpen(false);
+      }
+    };
+    handleResize();
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [setSidebarOpen]);
+
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (composerRef.current && !composerRef.current.contains(e.target as Node)) {
+        setActivePopover(null);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setActivePopover(null);
+        setIsCommandPaletteOpen(false);
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setActivePopover(null);
+        setIsCommandPaletteOpen((v) => !v);
+        setCommandQuery('');
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, []);
+
+  const customList = useMemo(() => Object.values(customEndpoints), [customEndpoints]);
+  const hasAnyConfiguredKey =
+    serverOwnerAuthorized || Object.keys(storedKeys).length > 0 || customList.length > 0;
+
+  // Compute Tokens Used & Remaining for the currently targeted provider
+  const tokenBudgetSummary = useMemo(() => {
+    if (!hasAnyConfiguredKey) {
+      return {
+        providerLabel: 'No Key Configured',
+        usedTokens: 0,
+        allowanceTokens: 0,
+        remainingTokens: 0,
+        percentUsed: 0,
+      };
+    }
+
+    if (activeChat.selectedMode.startsWith('custom:')) {
+      const withoutPrefix = activeChat.selectedMode.slice(7);
+      const epId = withoutPrefix.split(':')[0];
+      const ep = customEndpoints[epId];
+      if (ep) {
+        return {
+          providerLabel: ep.name,
+          ...calculateTokenBudget(ep.tokensUsed ?? 0, ep.tokenAllowance ?? 500_000),
+        };
+      }
+    }
+
+    let targetProvider: ProviderId | null = null;
+    if (activeChat.selectedMode !== 'auto' && activeChat.selectedMode.includes(':')) {
+      const pid = activeChat.selectedMode.split(':')[0] as ProviderId;
+      if (pid === 'gemini-server' ? serverOwnerAuthorized : Boolean(storedKeys[pid])) {
+        targetProvider = pid;
+      }
+    }
+    if (!targetProvider) {
+      targetProvider =
+        priorityOrder.find((p) =>
+          p === 'gemini-server' ? serverOwnerAuthorized : Boolean(storedKeys[p])
+        ) ?? null;
+    }
+
+    if (!targetProvider && customList.length > 0) {
+      const firstEp = customList[0];
+      return {
+        providerLabel: firstEp.name,
+        ...calculateTokenBudget(firstEp.tokensUsed ?? 0, firstEp.tokenAllowance ?? 500_000),
+      };
+    }
+
+    if (targetProvider === 'gemini-server' && serverOwnerAuthorized) {
+      return {
+        providerLabel: 'Owner Gemini',
+        ...calculateTokenBudget(workspaceTokensUsed, workspaceTokenAllowance),
+      };
+    }
+
+    if (targetProvider && storedKeys[targetProvider]) {
+      const entry = storedKeys[targetProvider]!;
+      const allowance =
+        entry.tokenAllowance ?? PROVIDERS[targetProvider].defaultTokenAllowance;
+      const used = entry.tokensUsed ?? 0;
+      return {
+        providerLabel: PROVIDERS[targetProvider].shortName,
+        ...calculateTokenBudget(used, allowance),
+      };
+    }
+
+    return {
+      providerLabel: 'No Key Configured',
+      usedTokens: 0,
+      allowanceTokens: 0,
+      remainingTokens: 0,
+      percentUsed: 0,
+    };
+  }, [
+    hasAnyConfiguredKey,
+    activeChat.selectedMode,
+    priorityOrder,
+    storedKeys,
+    customEndpoints,
+    customList,
+    serverOwnerAuthorized,
+    workspaceTokenAllowance,
+    workspaceTokensUsed,
+  ]);
+
+  const availableModelChoices = useMemo(() => {
+    const items: Array<{ value: string; label: string }> = [
+      { value: 'auto', label: 'Auto (Smart Fallback)' },
+    ];
+
+    for (const ep of customList) {
+      const models = ep.availableModels.length > 0 ? ep.availableModels : [ep.defaultModel];
+      for (const m of models) {
+        items.push({
+          value: `custom:${ep.id}:${m}`,
+          label: `${ep.name} · ${m}`,
+        });
+      }
+    }
+
+    for (const providerId of priorityOrder) {
+      const cfg = PROVIDERS[providerId];
+      const hasAccess =
+        providerId === 'gemini-server'
+          ? serverOwnerAuthorized
+          : Boolean(storedKeys[providerId]);
+      if (!hasAccess) continue;
+      for (const m of cfg.availableModels) {
+        items.push({
+          value: `${providerId}:${m.id}`,
+          label: `${cfg.shortName} · ${m.label}`,
+        });
+      }
+    }
+    return items;
+  }, [priorityOrder, storedKeys, customList, serverOwnerAuthorized]);
+
+  const handleFilesSelected = async (files: FileList | File[]) => {
+    const list = Array.from(files);
+    if (list.length === 0) return;
+
+    setIsParsingFiles(true);
+    setUploadError(null);
+    const driveToken = getInMemoryDriveToken();
+
+    try {
+      const parsedList: Attachment[] = [];
+      for (const file of list) {
+        const attachment = await parseUploadedFile(file);
+
+        // Auto-upload to Google Drive 01_User_Uploads if signed in
+        if (driveToken && driveFolders) {
+          try {
+            setDriveSyncStatus('syncing');
+            const uploaded = await uploadFileToDriveFolder({
+              accessToken: driveToken,
+              folderId: driveFolders.uploadsId,
+              chatTopic: activeChat.title,
+              cleanFileName: file.name,
+              extension: file.name.split('.').pop() || 'bin',
+              blob: file,
+              mimeType: file.type || 'application/octet-stream',
+            });
+            attachment.driveFileId = uploaded.id;
+            attachment.driveWebViewLink = uploaded.webViewLink;
+            setDriveSyncStatus('synced');
+          } catch {
+            setDriveSyncStatus('error', 'Upload sync paused');
+          }
+        }
+
+        parsedList.push(attachment);
+      }
+      setPendingAttachments((prev) => [...prev, ...parsedList]);
+    } catch (err: unknown) {
+      setUploadError(err instanceof Error ? err.message : 'Unable to parse attached file.');
+    } finally {
+      setIsParsingFiles(false);
+    }
+  };
+
+  const handleImportGoogleWorkspaceDocOrSheet = async () => {
+    const raw = googleUrlInput.trim();
+    if (!raw || !showGoogleImportRow) return;
+    const token = getInMemoryDriveToken();
+    if (!token) {
+      setActivePopover(null);
+      await onGoogleSignIn();
+      return;
+    }
+
+    setIsImportingSource(true);
+    setUploadError(null);
+    try {
+      if (showGoogleImportRow === 'sheet') {
+        const sheet = await readGoogleSheet(token, raw);
+        const att: Attachment = {
+          id: `att-gsheet-${Date.now()}`,
+          name: `${sheet.title}.csv`,
+          mimeType: 'text/csv',
+          size: sheet.csv.length,
+          kind: 'data',
+          extractedText: sheet.csv,
+        };
+        setPendingAttachments((prev) => [...prev, att]);
+      } else {
+        const doc = await readGoogleDoc(token, raw);
+        const att: Attachment = {
+          id: `att-gdoc-${Date.now()}`,
+          name: `${doc.title}.txt`,
+          mimeType: 'text/plain',
+          size: doc.text.length,
+          kind: 'document',
+          extractedText: doc.text,
+        };
+        setPendingAttachments((prev) => [...prev, att]);
+      }
+      setGoogleUrlInput('');
+      setShowGoogleImportRow(null);
+      setActivePopover(null);
+    } catch (err: unknown) {
+      setUploadError(
+        err instanceof Error ? err.message : 'Unable to read Google Doc/Sheet. Verify access.'
+      );
+    } finally {
+      setIsImportingSource(false);
+    }
+  };
+
+  const handlePullWorkspaceSummary = async (kind: 'gmail' | 'calendar' | 'tasks') => {
+    const token = getInMemoryDriveToken();
+    if (!token) {
+      setActivePopover(null);
+      await onGoogleSignIn();
+      return;
+    }
+    setIsImportingSource(true);
+    setUploadError(null);
+    try {
+      const summary = await fetchWorkspaceContextSummary(token, kind);
+      const labelMap = {
+        gmail: 'Gmail_Recent_Context.md',
+        calendar: 'Calendar_Schedule_Context.md',
+        tasks: 'Google_Tasks_Context.md',
+      };
+      setPendingAttachments((prev) => [
+        ...prev,
+        {
+          id: `att-${kind}-${Date.now()}`,
+          name: labelMap[kind],
+          mimeType: 'text/markdown',
+          size: summary.length,
+          kind: 'document',
+          extractedText: summary,
+        },
+      ]);
+      setActivePopover(null);
+    } catch (err: unknown) {
+      setUploadError(
+        err instanceof Error ? err.message : `Unable to fetch ${kind} data.`
+      );
+    } finally {
+      setIsImportingSource(false);
+    }
+  };
+
+  const handleImportGithubFile = async () => {
+    const repo = githubRepoInput.trim();
+    const path = githubPathInput.trim() || 'README.md';
+    if (!repo.includes('/')) {
+      setUploadError('Enter repository as owner/repo (e.g. vercel/next.js).');
+      return;
+    }
+    const ghToken = integrations.github?.token;
+    setIsImportingSource(true);
+    setUploadError(null);
+    try {
+      const res = await fetch(
+        `https://api.github.com/repos/${repo}/contents/${path.replace(/^\/+/, '')}`,
+        {
+          headers: {
+            Accept: 'application/vnd.github.raw+json',
+            ...(ghToken ? { Authorization: `Bearer ${ghToken}` } : {}),
+          },
+        }
+      );
+      if (!res.ok) {
+        throw new Error(`GitHub returned HTTP ${res.status}. Check repo/path or connect token in Settings.`);
+      }
+      const text = await res.text();
+      setPendingAttachments((prev) => [
+        ...prev,
+        {
+          id: `att-gh-${Date.now()}`,
+          name: `${repo.split('/')[1]}-${path.split('/').pop() || 'file.txt'}`,
+          mimeType: 'text/plain',
+          size: text.length,
+          kind: 'code',
+          extractedText: text,
+        },
+      ]);
+      setShowGithubRow(false);
+      setActivePopover(null);
+    } catch (err: unknown) {
+      setUploadError(err instanceof Error ? err.message : 'GitHub import failed.');
+    } finally {
+      setIsImportingSource(false);
+    }
+  };
+
+  const handleStopGenerating = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setIsStreaming(false);
+  };
+
+  const runStreamForHistory = async (
+    historyForModel: ChatMessage[],
+    overridePresetId?: string,
+    overrideToolMode?: ToolModeId
+  ) => {
+    const effectivePreset =
+      SYSTEM_PROMPT_PRESETS.find((p) => p.id === (overridePresetId ?? activeChat.presetId)) ??
+      activePreset;
+    const effectiveTool =
+      TOOL_MODES.find((t) => t.id === (overrideToolMode ?? activeChat.toolMode ?? 'general')) ??
+      activeToolMode;
+
+    const systemPromptParts = [effectivePreset.prompt];
+    if (effectiveTool.systemAddendum) {
+      systemPromptParts.push(effectiveTool.systemAddendum);
+    }
+    if (activeChat.generationParams?.customSystemInstructions?.trim()) {
+      systemPromptParts.push(activeChat.generationParams.customSystemInstructions.trim());
+    }
+
+    const assistantId = `msg-${Date.now() + 1}-a`;
+    const placeholderAssistant: ChatMessage = {
+      id: assistantId,
+      role: 'assistant',
+      content: '',
+      createdAt: Date.now() + 1,
+    };
+
+    appendMessage(activeChat.id, placeholderAssistant);
+    setIsStreaming(true);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const startedAt = performance.now();
+
+    let accumulated = '';
+    try {
+      const result = await streamWithAutoFailover({
+        messages: historyForModel,
+        systemPrompt: systemPromptParts.join('\n\n'),
+        selectedMode: activeChat.selectedMode,
+        priorityOrder,
+        decryptedKeys,
+        selectedModelsByProvider,
+        allowServerOwnerGemini: serverOwnerAuthorized,
+        customEndpoints: customList,
+        decryptedCustomKeys,
+        temperature: activeChat.generationParams?.temperature,
+        maxOutputTokens: activeChat.generationParams?.maxOutputTokens,
+        signal: controller.signal,
+        onFailover: (notice) => {
+          updateMessageContent(activeChat.id, assistantId, (prev) => ({
+            ...prev,
+            failoverNotice: notice,
+          }));
+        },
+        onToken: (chunk, activeProvider, activeModel) => {
+          accumulated += chunk;
+          updateMessageContent(activeChat.id, assistantId, (prev) => ({
+            ...prev,
+            content: accumulated,
+            providerUsed: activeProvider,
+            modelUsed: activeModel,
+          }));
+          const fenceCount = (accumulated.match(/```/g) ?? []).length;
+          if (fenceCount >= 2 && fenceCount % 2 === 0 && chunk.includes('`')) {
+            syncArtifactsFromMessage(activeChat.id, assistantId, accumulated);
+          }
+        },
+      });
+
+      const latencyMs = Math.round(performance.now() - startedAt);
+      const inputTokens = historyForModel.reduce(
+        (sum, m) => sum + estimateTokens(m.content),
+        0
+      );
+      const outputTokens = estimateTokens(result.fullText || accumulated);
+
+      recordProviderTokenUsage(result.providerUsed, inputTokens + outputTokens);
+
+      updateMessageContent(activeChat.id, assistantId, (prev) => ({
+        ...prev,
+        content: result.fullText || accumulated,
+        providerUsed: result.providerUsed,
+        modelUsed: result.modelUsed,
+        latencyMs,
+        failoverNotice: result.failoverNotice ?? prev.failoverNotice,
+        tokenUsage: {
+          inputTokens,
+          outputTokens,
+          estimatedCostUsd: (inputTokens * 0.1 + outputTokens * 0.4) / 1_000_000,
+        },
+      }));
+
+      syncArtifactsFromMessage(
+        activeChat.id,
+        assistantId,
+        result.fullText || accumulated
+      );
+
+      // Auto-backup chat history to Google Drive if signed in
+      const token = getInMemoryDriveToken();
+      if (token && driveFolders) {
+        const latestChat = useWorkspaceStore
+          .getState()
+          .chats.find((c) => c.id === activeChat.id);
+        if (latestChat) {
+          void backupChatHistoryToDrive({
+            accessToken: token,
+            folders: driveFolders,
+            chat: latestChat,
+          })
+            .then((backup) => {
+              updateChatDriveBackup(activeChat.id, backup.id, backup.webViewLink);
+              setDriveSyncStatus('synced');
+            })
+            .catch(() => {
+              // Non-blocking background backup
+            });
+        }
+      }
+    } catch (err: unknown) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        if (accumulated) {
+          syncArtifactsFromMessage(activeChat.id, assistantId, accumulated);
+        }
+      } else {
+        const message = err instanceof Error ? err.message : 'Generation failed.';
+        updateMessageContent(activeChat.id, assistantId, (prev) => ({
+          ...prev,
+          content: accumulated
+            ? `${accumulated}\n\n---\n*Stream interrupted: ${message}*`
+            : `Unable to complete request: ${message}`,
+          isError: true,
+        }));
+      }
+    } finally {
+      abortControllerRef.current = null;
+      setIsStreaming(false);
+    }
+  };
+
+  const handleSendMessage = async (
+    overridePrompt?: string,
+    overridePresetId?: string,
+    overrideToolMode?: ToolModeId
+  ) => {
+    const text = (overridePrompt ?? activeChat.draft).trim();
+    if ((!text && pendingAttachments.length === 0) || isStreaming) return;
+
+    if (!hasAnyConfiguredKey) {
+      setUploadError(
+        'Guest Mode protects the host API key. Click "Connect API Key / Link" to add your own provider link + key, or sign in with Google.'
+      );
+      setApiKeyModalOpen(true);
+      return;
+    }
+
+    const userMessage: ChatMessage = {
+      id: `msg-${Date.now()}-u`,
+      role: 'user',
+      content: text || 'Please analyze the attached file(s).',
+      createdAt: Date.now(),
+      attachments: pendingAttachments.length > 0 ? [...pendingAttachments] : undefined,
+    };
+
+    const historyForModel = [...activeChat.messages, userMessage];
+
+    appendMessage(activeChat.id, userMessage);
+    if (!overridePrompt) {
+      updateChatDraft(activeChat.id, '');
+    }
+    setPendingAttachments([]);
+    setActivePopover(null);
+    setUploadError(null);
+
+    await runStreamForHistory(historyForModel, overridePresetId, overrideToolMode);
+  };
+
+  const handleRegenerateAssistant = async (assistantMessageId: string) => {
+    if (isStreaming) return;
+    if (!hasAnyConfiguredKey) {
+      setApiKeyModalOpen(true);
+      return;
+    }
+    const historyBefore = truncateChatFromMessage(activeChat.id, assistantMessageId);
+    if (historyBefore.length === 0) return;
+    await runStreamForHistory(historyBefore);
+  };
+
+  const handleCopyMessage = async (msgId: string, content: string) => {
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopiedMsgId(msgId);
+      setTimeout(() => setCopiedMsgId(null), 1600);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleOpenArtifactByCode = (code: string) => {
+    const normalized = code.trim();
+    const match = chatArtifacts.find((art) =>
+      art.versions.some((v) => v.content.trim() === normalized)
+    );
+    if (match) {
+      setActiveArtifactId(match.id);
+      return;
+    }
+    const msgWithCode = activeChat.messages.find((m) =>
+      m.content.includes(normalized.slice(0, 60))
+    );
+    if (msgWithCode) {
+      syncArtifactsFromMessage(activeChat.id, msgWithCode.id, msgWithCode.content);
+      return;
+    }
+    if (chatArtifacts.length > 0) {
+      setActiveArtifactId(chatArtifacts[chatArtifacts.length - 1].id);
+    }
+  };
+
+  const handleExportZipBundle = async () => {
+    const versions = chatArtifacts.map(
+      (a) => a.versions[a.versions.length - 1]
+    );
+    const bundle = await exportWorkspaceBundleZip(activeChat, versions);
+    downloadBlob(bundle.blob, bundle.filename);
+  };
+
+  const ActiveToolIcon = getToolIcon(activeToolMode.id);
+
+  return (
+    <div
+      className="flex h-screen w-full overflow-hidden bg-zinc-50 dark:bg-[#111113] text-zinc-900 dark:text-zinc-100"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setIsDragging(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setIsDragging(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDragging(false);
+        if (e.dataTransfer.files.length > 0) {
+          void handleFilesSelected(e.dataTransfer.files);
+        }
+      }}
+    >
+      {/* Left Collapsible Sidebar */}
+      {sidebarOpen && (
+        <>
+          <button
+            type="button"
+            aria-label="Close navigation sidebar"
+            onClick={() => setSidebarOpen(false)}
+            className="fixed inset-0 z-30 bg-black/40 lg:hidden"
+          />
+          <div className="fixed inset-y-0 left-0 z-40 lg:static lg:z-auto">
+            <Sidebar onGoogleSignIn={onGoogleSignIn} onSignOut={onSignOut} />
+          </div>
+        </>
+      )}
+
+      {/* Center + Right Split Workspace */}
+      <div className="flex min-w-0 flex-1 overflow-hidden">
+        {/* Center Chat Stream Column */}
+        <div className="flex min-w-0 flex-1 flex-col">
+          {/* Top Workspace Header */}
+          <header className="flex items-center justify-between gap-3 border-b border-zinc-200 dark:border-zinc-800 bg-white/80 dark:bg-[#141417]/80 backdrop-blur-sm px-4 py-2.5">
+            <div className="flex min-w-0 items-center gap-2.5">
+              {!sidebarOpen && (
+                <button
+                  type="button"
+                  onClick={() => setSidebarOpen(true)}
+                  aria-label="Open sidebar"
+                  className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 shrink-0"
+                >
+                  <PanelLeftOpen className="h-4 w-4" />
+                </button>
+              )}
+
+              <h1 className="truncate text-sm font-semibold text-zinc-900 dark:text-zinc-100 min-w-0 max-w-[150px] sm:max-w-[260px]">
+                {activeChat.title}
+              </h1>
+
+              {/* System Prompt Preset Selector */}
+              <label htmlFor="preset-select" className="sr-only">
+                System Prompt Preset
+              </label>
+              <select
+                id="preset-select"
+                value={activeChat.presetId}
+                onChange={(e) => updateChatPreset(activeChat.id, e.target.value)}
+                className="hidden sm:block rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-700 dark:text-zinc-200"
+              >
+                {SYSTEM_PROMPT_PRESETS.map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsCommandPaletteOpen(true);
+                  setCommandQuery('');
+                }}
+                aria-label="Open quick command palette"
+                title="Quick Command Palette (Ctrl/Cmd + K)"
+                className="hidden md:inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1 text-xs text-zinc-500 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 whitespace-nowrap shrink-0"
+              >
+                <Command className="h-3 w-3" />
+                <span>K</span>
+              </button>
+
+              {/* Tokens Used & Tokens Remaining */}
+              <button
+                type="button"
+                onClick={() => setApiKeyModalOpen(true)}
+                title={`${tokenBudgetSummary.providerLabel} · Click to manage API keys and token allowances`}
+                className="inline-flex items-center gap-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 py-1 text-xs text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 tabular-nums whitespace-nowrap shrink-0 transition-colors"
+              >
+                {hasAnyConfiguredKey ? (
+                  <>
+                    <span>
+                      Used:{' '}
+                      <strong className="font-semibold text-zinc-900 dark:text-zinc-100">
+                        {formatCompactTokens(tokenBudgetSummary.usedTokens)}
+                      </strong>
+                    </span>
+                    <span className="text-zinc-400" aria-hidden="true">
+                      ·
+                    </span>
+                    <span>
+                      Remaining:{' '}
+                      <strong className="font-semibold text-emerald-700 dark:text-emerald-400">
+                        {formatCompactTokens(tokenBudgetSummary.remainingTokens)}
+                      </strong>
+                    </span>
+                  </>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 font-medium text-amber-700 dark:text-amber-400">
+                    <KeyRound className="h-3.5 w-3.5" />
+                    <span>Connect API Key</span>
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSettingsModalOpen(true, 'integrations')}
+                aria-label="Open Settings and Tool Integrations"
+                title="Settings & Tool Integrations"
+                className="rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-1.5 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors shrink-0"
+              >
+                <Settings className="h-4 w-4" />
+              </button>
+
+              {activeChat.messages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleExportZipBundle}
+                  aria-label="Export chat and artifacts as ZIP"
+                  title="Export chat & artifacts (.zip)"
+                  className="hidden sm:inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 whitespace-nowrap shrink-0"
+                >
+                  <Archive className="h-3.5 w-3.5" />
+                  <span>ZIP</span>
+                </button>
+              )}
+
+              {chatArtifacts.length > 0 && !activeArtifact && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setActiveArtifactId(chatArtifacts[chatArtifacts.length - 1].id)
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-700 whitespace-nowrap shrink-0"
+                >
+                  <PanelRightOpen className="h-3.5 w-3.5" />
+                  <span>Artifacts ({chatArtifacts.length})</span>
+                </button>
+              )}
+            </div>
+          </header>
+
+          {/* Messages Viewport */}
+          <main className="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+            <div className="mx-auto max-w-3xl space-y-6">
+              {activeChat.messages.length === 0 ? (
+                <div className="py-4 sm:py-16 space-y-6 sm:space-y-8">
+                  <div className="space-y-2.5">
+                    <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-50 text-balance">
+                      What would you like to build or analyze?
+                    </h2>
+                    <p className="text-sm text-zinc-600 dark:text-zinc-400">
+                      Preset:{' '}
+                      <span className="font-medium text-zinc-800 dark:text-zinc-200">
+                        {activePreset.name}
+                      </span>{' '}
+                      · Tool:{' '}
+                      <span className="font-medium text-zinc-800 dark:text-zinc-200">
+                        {activeToolMode.name}
+                      </span>{' '}
+                      — {activePreset.description}
+                    </p>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    {STARTER_PROMPTS.map((starter) => (
+                      <button
+                        key={starter.title}
+                        type="button"
+                        onClick={() => {
+                          updateChatPreset(activeChat.id, starter.presetId);
+                          updateChatToolMode(activeChat.id, starter.toolMode);
+                          void handleSendMessage(
+                            starter.prompt,
+                            starter.presetId,
+                            starter.toolMode
+                          );
+                        }}
+                        className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#161619] p-4 text-left hover:border-blue-500/60 dark:hover:border-blue-500/60 transition-colors flex flex-col justify-between gap-3"
+                      >
+                        <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 leading-snug">
+                          {starter.title}
+                        </span>
+                        <span className="text-[11px] text-zinc-500 dark:text-zinc-400 line-clamp-2">
+                          {starter.prompt}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                activeChat.messages.map((msg) => {
+                  const isUser = msg.role === 'user';
+                  const msgArtifacts = (msg.artifactIds ?? [])
+                    .map((id) => artifacts[id])
+                    .filter(Boolean);
+
+                  return (
+                    <article
+                      key={msg.id}
+                      className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
+                    >
+                      {isUser ? (
+                        <div className="max-w-[85%] rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-800/80 px-4 py-3 text-[15px] leading-relaxed text-zinc-900 dark:text-zinc-100 space-y-2.5">
+                          {msg.attachments && msg.attachments.length > 0 && (
+                            <div className="flex flex-wrap gap-2">
+                              {msg.attachments.map((att) => (
+                                <div
+                                  key={att.id}
+                                  className="flex items-center gap-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs"
+                                >
+                                  {att.kind === 'image' && att.base64Data ? (
+                                    <img
+                                      src={att.base64Data}
+                                      alt={att.name}
+                                      className="h-7 w-7 rounded object-cover"
+                                    />
+                                  ) : att.kind === 'data' ? (
+                                    <FileSpreadsheet className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                                  ) : att.kind === 'code' ? (
+                                    <FileCode className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                                  ) : (
+                                    <FileText className="h-4 w-4 text-zinc-500" />
+                                  )}
+                                  <span className="max-w-[140px] truncate font-medium">
+                                    {att.name}
+                                  </span>
+                                  {att.driveWebViewLink && (
+                                    <a
+                                      href={att.driveWebViewLink}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      aria-label={`Open ${att.name} in Google Drive`}
+                                      className="text-emerald-600 dark:text-emerald-400 hover:underline inline-flex items-center gap-0.5"
+                                    >
+                                      <Check className="h-3 w-3" />
+                                      <ExternalLink className="h-3 w-3" />
+                                    </a>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          <p className="whitespace-pre-wrap">{msg.content}</p>
+                        </div>
+                      ) : (
+                        <div className="w-full space-y-2.5">
+                          {/* Model indicator, Telemetry & Failover badge */}
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+                            <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                              Nou AI
+                            </span>
+                            {msg.providerUsed && msg.modelUsed && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono text-[11px]">
+                                  {PROVIDERS[msg.providerUsed as ProviderId]?.shortName ||
+                                    customEndpoints[msg.providerUsed]?.name ||
+                                    msg.providerUsed}{' '}
+                                  ({msg.modelUsed})
+                                </span>
+                              </>
+                            )}
+                            {typeof msg.latencyMs === 'number' && msg.latencyMs > 0 && (
+                              <span className="text-[11px] tabular-nums text-zinc-400">
+                                · {(msg.latencyMs / 1000).toFixed(2)}s
+                              </span>
+                            )}
+                            {msg.tokenUsage && (
+                              <span className="text-[11px] tabular-nums text-zinc-400">
+                                · {msg.tokenUsage.outputTokens} tok
+                              </span>
+                            )}
+                            {msg.failoverNotice && (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                                <RefreshCw className="h-3 w-3" />
+                                <span>
+                                  Switched to{' '}
+                                  {PROVIDERS[msg.failoverNotice.toProvider as ProviderId]?.shortName ||
+                                    customEndpoints[msg.failoverNotice.toProvider]?.name ||
+                                    msg.failoverNotice.toProvider}{' '}
+                                  ({msg.failoverNotice.toModel}) due to {msg.failoverNotice.reason}
+                                </span>
+                              </span>
+                            )}
+                          </div>
+
+                          {msg.isError ? (
+                            <div className="flex items-start gap-2 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 p-3.5 text-sm text-rose-800 dark:text-rose-200">
+                              <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                              <span>{msg.content}</span>
+                            </div>
+                          ) : msg.content ? (
+                            <div className="font-editorial">
+                              <MarkdownRenderer
+                                content={msg.content}
+                                onOpenArtifactByCode={handleOpenArtifactByCode}
+                              />
+                            </div>
+                          ) : (
+                            <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400 py-2">
+                              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600 dark:text-blue-400" />
+                              <span>Streaming response...</span>
+                            </div>
+                          )}
+
+                          {/* Artifact Quick Cards */}
+                          {msgArtifacts.length > 0 && (
+                            <div className="flex flex-wrap gap-2 pt-1">
+                              {msgArtifacts.map((art) => (
+                                <button
+                                  key={art.id}
+                                  type="button"
+                                  onClick={() => setActiveArtifactId(art.id)}
+                                  className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium transition-colors ${
+                                    activeArtifactId === art.id
+                                      ? 'border-blue-600 bg-blue-50/70 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300'
+                                      : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#161619] text-zinc-800 dark:text-zinc-200 hover:border-zinc-300 dark:hover:border-zinc-700'
+                                  }`}
+                                >
+                                  <PanelRightOpen className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                                  <span>{art.title}</span>
+                                  <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                                    v{art.activeVersion}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* Power Message Actions: Copy, Regenerate, Fork Chat */}
+                          {msg.content && !isStreaming && (
+                            <div className="flex items-center gap-1 pt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyMessage(msg.id, msg.content)}
+                                className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+                              >
+                                {copiedMsgId === msg.id ? (
+                                  <>
+                                    <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                                    <span>Copied</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="h-3 w-3" />
+                                    <span>Copy</span>
+                                  </>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleRegenerateAssistant(msg.id)}
+                                className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                <span>Regenerate</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => forkChatAtMessage(activeChat.id, msg.id)}
+                                className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+                              >
+                                <GitBranch className="h-3 w-3" />
+                                <span>Fork Chat</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })
+              )}
+              <div ref={messagesEndRef} />
+            </div>
+          </main>
+
+          {/* Bottom Composer with Gemini-style '+' Attach Menu, Tools Menu, Generation Params & Model Selector */}
+          <div className="border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50/90 dark:bg-[#111113]/90 px-4 py-3 sm:px-6">
+            <div ref={composerRef} className="relative mx-auto max-w-3xl space-y-2">
+              {!hasAnyConfiguredKey && (
+                <div
+                  role="status"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/25 px-3.5 py-2 text-xs text-amber-900 dark:text-amber-200"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Lock className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <span>
+                      {user?.isGuest
+                        ? 'Guest Mode protects the host API key. Connect any provider link + key or sign in with Google to auto-load your keys.'
+                        : 'Add your Google AI Studio link + API key (or any provider) to start chatting with your account.'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setApiKeyModalOpen(true)}
+                      className="rounded-lg bg-zinc-900 dark:bg-zinc-100 px-2.5 py-1 text-[11px] font-semibold text-white dark:text-zinc-900 hover:bg-zinc-800 dark:hover:bg-zinc-200 whitespace-nowrap"
+                    >
+                      Connect API Key / Link
+                    </button>
+                    {user?.isGuest && (
+                      <button
+                        type="button"
+                        onClick={() => void onGoogleSignIn()}
+                        className="rounded-lg border border-amber-300 dark:border-amber-800 bg-white dark:bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-800 dark:text-zinc-200 hover:bg-amber-100/60 dark:hover:bg-zinc-800 whitespace-nowrap"
+                      >
+                        Sign in with Google
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {uploadError && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 px-3 py-1.5 text-xs text-rose-700 dark:text-rose-300">
+                  <span>{uploadError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setUploadError(null)}
+                    aria-label="Dismiss upload error"
+                    className="rounded p-0.5 hover:bg-rose-100 dark:hover:bg-rose-900"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {/* File Preview Chips */}
+              {pendingAttachments.length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {pendingAttachments.map((att) => (
+                    <div
+                      key={att.id}
+                      className="flex items-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs"
+                    >
+                      {att.kind === 'image' && att.base64Data ? (
+                        <img
+                          src={att.base64Data}
+                          alt={att.name}
+                          className="h-6 w-6 rounded object-cover"
+                        />
+                      ) : att.kind === 'image' ? (
+                        <ImageIcon className="h-4 w-4 text-blue-600" />
+                      ) : att.kind === 'data' ? (
+                        <FileSpreadsheet className="h-4 w-4 text-emerald-600" />
+                      ) : att.kind === 'code' ? (
+                        <FileCode className="h-4 w-4 text-blue-600" />
+                      ) : (
+                        <FileText className="h-4 w-4 text-zinc-500" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="max-w-[150px] truncate font-medium text-zinc-800 dark:text-zinc-200">
+                          {att.name}
+                        </div>
+                        <div className="text-[10px] text-zinc-500 tabular-nums">
+                          {formatBytes(att.size)}
+                          {att.driveWebViewLink ? ' · Synced to Drive' : ''}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPendingAttachments((prev) =>
+                            prev.filter((item) => item.id !== att.id)
+                          )
+                        }
+                        aria-label={`Remove ${att.name}`}
+                        className="rounded p-0.5 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-700"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Gemini-Style '+' Attach Menu Popover */}
+              {activePopover === 'attach' && (
+                <div
+                  role="menu"
+                  aria-label="Add files or connected sources"
+                  className="absolute bottom-full left-0 z-30 mb-2 w-80 sm:w-96 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#18181c] p-2 shadow-xl space-y-1"
+                >
+                  <div className="px-2.5 py-1 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                    Add to prompt
+                  </div>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setActivePopover(null);
+                      fileInputRef.current?.click();
+                    }}
+                    className="flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800/80 transition-colors"
+                  >
+                    <Upload className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                    <div>
+                      <div className="font-medium text-zinc-900 dark:text-zinc-100">
+                        Upload from device
+                      </div>
+                      <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                        Images, PDF, Word, Excel, CSV, JSON, or code
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setActivePopover(null);
+                      setDriveModalOpen(true);
+                    }}
+                    className="flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800/80 transition-colors"
+                  >
+                    <HardDrive className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <div>
+                      <div className="font-medium text-zinc-900 dark:text-zinc-100">
+                        Add from Google Drive
+                      </div>
+                      <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                        Browse AI_Workspace_App synced files
+                      </div>
+                    </div>
+                  </button>
+
+                  <div className="grid grid-cols-2 gap-1 px-1 py-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setShowGoogleImportRow((prev) => (prev === 'doc' ? null : 'doc'))
+                      }
+                      className="flex items-center gap-2 rounded-lg border border-zinc-200 dark:border-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    >
+                      <FileText className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                      <span>Google Doc</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setShowGoogleImportRow((prev) => (prev === 'sheet' ? null : 'sheet'))
+                      }
+                      className="flex items-center gap-2 rounded-lg border border-zinc-200 dark:border-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    >
+                      <Sheet className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span>Google Sheet</span>
+                    </button>
+                  </div>
+
+                  {showGoogleImportRow && (
+                    <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 p-2 space-y-2">
+                      <input
+                        type="text"
+                        value={googleUrlInput}
+                        onChange={(e) => setGoogleUrlInput(e.target.value)}
+                        placeholder={
+                          showGoogleImportRow === 'sheet'
+                            ? 'Paste Google Sheet URL or ID...'
+                            : 'Paste Google Doc URL or ID...'
+                        }
+                        aria-label="Google Doc or Sheet URL or ID"
+                        className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-900 dark:text-zinc-100"
+                      />
+                      <div className="flex justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowGoogleImportRow(null)}
+                          className="rounded-lg px-2 py-1 text-[11px] text-zinc-500 hover:text-zinc-800"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isImportingSource}
+                          onClick={() => void handleImportGoogleWorkspaceDocOrSheet()}
+                          className="rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                        >
+                          {isImportingSource ? 'Importing...' : 'Import'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Quick Workspace Pulls: Gmail, Calendar, Tasks */}
+                  <div className="grid grid-cols-3 gap-1 px-1 py-1">
+                    <button
+                      type="button"
+                      disabled={isImportingSource}
+                      onClick={() => void handlePullWorkspaceSummary('gmail')}
+                      className="flex items-center justify-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 px-2 py-1.5 text-[11px] font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    >
+                      <Mail className="h-3 w-3 text-rose-500" />
+                      <span>Gmail</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isImportingSource}
+                      onClick={() => void handlePullWorkspaceSummary('calendar')}
+                      className="flex items-center justify-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 px-2 py-1.5 text-[11px] font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    >
+                      <Calendar className="h-3 w-3 text-blue-500" />
+                      <span>Calendar</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isImportingSource}
+                      onClick={() => void handlePullWorkspaceSummary('tasks')}
+                      className="flex items-center justify-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 px-2 py-1.5 text-[11px] font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    >
+                      <CheckSquare className="h-3 w-3 text-emerald-500" />
+                      <span>Tasks</span>
+                    </button>
+                  </div>
+
+                  {/* GitHub Import */}
+                  <button
+                    type="button"
+                    onClick={() => setShowGithubRow((v) => !v)}
+                    className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800/80 transition-colors"
+                  >
+                    <div className="flex items-center gap-3">
+                      <FolderGit2 className="h-4 w-4 text-zinc-700 dark:text-zinc-300 shrink-0" />
+                      <div>
+                        <div className="font-medium text-zinc-900 dark:text-zinc-100">
+                          Import from GitHub
+                        </div>
+                        <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                          Fetch any file from a GitHub repository
+                        </div>
+                      </div>
+                    </div>
+                  </button>
+
+                  {showGithubRow && (
+                    <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 p-2 space-y-2">
+                      <input
+                        type="text"
+                        value={githubRepoInput}
+                        onChange={(e) => setGithubRepoInput(e.target.value)}
+                        placeholder="owner/repo (e.g. facebook/react)"
+                        aria-label="GitHub repository owner and name"
+                        className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-900 dark:text-zinc-100"
+                      />
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={githubPathInput}
+                          onChange={(e) => setGithubPathInput(e.target.value)}
+                          placeholder="File path (e.g. package.json)"
+                          aria-label="GitHub file path"
+                          className="min-w-0 flex-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-900 dark:text-zinc-100"
+                        />
+                        <button
+                          type="button"
+                          disabled={isImportingSource}
+                          onClick={() => void handleImportGithubFile()}
+                          className="rounded-lg bg-zinc-900 dark:bg-zinc-100 px-2.5 py-1.5 text-[11px] font-medium text-white dark:text-zinc-900 whitespace-nowrap"
+                        >
+                          Fetch
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="border-t border-zinc-200 dark:border-zinc-800 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActivePopover(null);
+                        setSettingsModalOpen(true, 'integrations');
+                      }}
+                      className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-zinc-100 dark:hover:bg-zinc-800/80"
+                    >
+                      <span>Configure Canva, Notion, Figma & Slack...</span>
+                      <Settings className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Tools Selector Popover */}
+              {activePopover === 'tools' && (
+                <div
+                  role="menu"
+                  aria-label="Select AI creation tool"
+                  className="absolute bottom-full left-10 z-30 mb-2 w-80 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#18181c] p-2 shadow-xl space-y-1"
+                >
+                  <div className="px-2.5 py-1 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                    Creation & Analysis Tools
+                  </div>
+
+                  {TOOL_MODES.map((tool) => {
+                    const Icon = getToolIcon(tool.id);
+                    const isSelected = activeToolMode.id === tool.id;
+                    return (
+                      <button
+                        key={tool.id}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={isSelected}
+                        onClick={() => {
+                          updateChatToolMode(activeChat.id, tool.id);
+                          setActivePopover(null);
+                        }}
+                        className={`flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs transition-colors ${
+                          isSelected
+                            ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                            : 'hover:bg-zinc-100 dark:hover:bg-zinc-800/80 text-zinc-800 dark:text-zinc-200'
+                        }`}
+                      >
+                        <Icon className="h-4 w-4 shrink-0 mt-0.5" />
+                        <div className="min-w-0 flex-1">
+                          <div className="font-medium">{tool.name}</div>
+                          <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                            {tool.description}
+                          </div>
+                        </div>
+                        {isSelected && <Check className="h-3.5 w-3.5 shrink-0 mt-0.5" />}
+                      </button>
+                    );
+                  })}
+
+                  <div className="border-t border-zinc-200 dark:border-zinc-800 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActivePopover(null);
+                        setSettingsModalOpen(true, 'integrations');
+                      }}
+                      className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/80"
+                    >
+                      <span>Manage Google & External Tool Connectors</span>
+                      <Settings className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Model Generation Parameters Popover */}
+              {activePopover === 'params' && (
+                <div
+                  role="dialog"
+                  aria-label="Model generation parameters"
+                  className="absolute bottom-full left-0 sm:left-28 z-30 mb-2 w-80 sm:w-96 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#18181c] p-4 shadow-xl space-y-3"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                      Model Generation Parameters
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setChatGenerationParams(activeChat.id, {
+                          temperature: 0.7,
+                          maxOutputTokens: 4096,
+                          customSystemInstructions: '',
+                        })
+                      }
+                      className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                    >
+                      Reset defaults
+                    </button>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <label
+                        htmlFor="param-temperature"
+                        className="text-zinc-700 dark:text-zinc-300 font-medium"
+                      >
+                        Temperature
+                      </label>
+                      <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+                        {(activeChat.generationParams?.temperature ?? 0.7).toFixed(1)}
+                      </span>
+                    </div>
+                    <input
+                      id="param-temperature"
+                      type="range"
+                      min={0}
+                      max={2}
+                      step={0.1}
+                      value={activeChat.generationParams?.temperature ?? 0.7}
+                      onChange={(e) =>
+                        setChatGenerationParams(activeChat.id, {
+                          temperature: Number(e.target.value),
+                        })
+                      }
+                      className="w-full accent-blue-600"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="param-max-tokens"
+                      className="block text-xs text-zinc-700 dark:text-zinc-300 font-medium"
+                    >
+                      Max Output Tokens
+                    </label>
+                    <select
+                      id="param-max-tokens"
+                      value={activeChat.generationParams?.maxOutputTokens ?? 4096}
+                      onChange={(e) =>
+                        setChatGenerationParams(activeChat.id, {
+                          maxOutputTokens: Number(e.target.value),
+                        })
+                      }
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-800 dark:text-zinc-200"
+                    >
+                      <option value={1024}>1,024 tokens (Concise)</option>
+                      <option value={2048}>2,048 tokens (Standard)</option>
+                      <option value={4096}>4,096 tokens (Balanced)</option>
+                      <option value={8192}>8,192 tokens (Long App/Doc)</option>
+                      <option value={16384}>16,384 tokens (Extended Codebase)</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="param-system-instructions"
+                      className="block text-xs text-zinc-700 dark:text-zinc-300 font-medium"
+                    >
+                      Custom System Instructions (this chat)
+                    </label>
+                    <textarea
+                      id="param-system-instructions"
+                      rows={3}
+                      value={activeChat.generationParams?.customSystemInstructions ?? ''}
+                      onChange={(e) =>
+                        setChatGenerationParams(activeChat.id, {
+                          customSystemInstructions: e.target.value,
+                        })
+                      }
+                      placeholder="e.g. Always respond with TypeScript strict types and Tailwind CSS v4..."
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Unified Gemini/Claude Composer Container */}
+              <div className="rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#161619] px-3.5 pt-2.5 pb-2 shadow-xs focus-within:border-blue-600 dark:focus-within:border-blue-500 transition-colors">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept=".png,.jpg,.jpeg,.webp,.pdf,.docx,.xlsx,.xls,.csv,.txt,.json,.js,.ts,.tsx,.jsx,.py,.html,.css,.md,.sql"
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files) {
+                      void handleFilesSelected(e.target.files);
+                      e.target.value = '';
+                    }
+                  }}
+                />
+
+                <label htmlFor="chat-composer-input" className="sr-only">
+                  Message Nou AI
+                </label>
+                <textarea
+                  id="chat-composer-input"
+                  rows={2}
+                  value={activeChat.draft}
+                  onChange={(e) => updateChatDraft(activeChat.id, e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      void handleSendMessage();
+                    }
+                  }}
+                  placeholder={
+                    activeToolMode.id === 'create-app'
+                      ? 'Describe the interactive app you want Nou AI to build...'
+                      : activeToolMode.id === 'create-website'
+                      ? 'Describe the website layout, brand, and sections to design...'
+                      : 'Ask Nou AI anything, attach files (+), or pick a tool...'
+                  }
+                  className="max-h-40 min-h-[44px] w-full resize-none bg-transparent py-1 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
+                />
+
+                {/* Bottom Input Bar Toolbar: '+' Attach Menu | Tools Selector | Params | Model Selector | Send */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-100 dark:border-zinc-800/80">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setActivePopover((prev) => (prev === 'attach' ? null : 'attach'))
+                      }
+                      disabled={isParsingFiles}
+                      aria-label="Add attachment or connected source"
+                      aria-expanded={activePopover === 'attach'}
+                      title="Upload files, Google Drive, Docs, Sheets, GitHub, or Workspace"
+                      className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border transition-colors shrink-0 ${
+                        activePopover === 'attach'
+                          ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400'
+                          : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                      }`}
+                    >
+                      {isParsingFiles ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Plus className="h-4 w-4" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setActivePopover((prev) => (prev === 'tools' ? null : 'tools'))
+                      }
+                      aria-label="Select AI creation tool"
+                      aria-expanded={activePopover === 'tools'}
+                      className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        activeToolMode.id !== 'general' || activePopover === 'tools'
+                          ? 'border-blue-600/60 bg-blue-50/70 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                          : 'border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                      }`}
+                    >
+                      <Wrench className="h-3.5 w-3.5" />
+                      <span>
+                        {activeToolMode.id === 'general' ? 'Tools' : activeToolMode.shortLabel}
+                      </span>
+                      <ChevronDown className="h-3 w-3 opacity-70" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setActivePopover((prev) => (prev === 'params' ? null : 'params'))
+                      }
+                      aria-label="Model parameters and system instructions"
+                      aria-expanded={activePopover === 'params'}
+                      title="Temperature, max tokens & system instructions"
+                      className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border transition-colors shrink-0 ${
+                        activePopover === 'params' ||
+                        Boolean(activeChat.generationParams?.customSystemInstructions?.trim())
+                          ? 'border-blue-600/60 bg-blue-50/70 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400'
+                          : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                      }`}
+                    >
+                      <SlidersHorizontal className="h-3.5 w-3.5" />
+                    </button>
+
+                    {activeToolMode.id !== 'general' && (
+                      <button
+                        type="button"
+                        onClick={() => updateChatToolMode(activeChat.id, 'general')}
+                        aria-label={`Clear ${activeToolMode.shortLabel} tool mode`}
+                        title="Reset to Standard Chat"
+                        className="inline-flex h-7 items-center gap-1 rounded-md bg-zinc-100 dark:bg-zinc-800 px-2 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100 whitespace-nowrap shrink-0"
+                      >
+                        <ActiveToolIcon className="h-3 w-3 text-blue-600 dark:text-blue-400" />
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {/* Model Selector directly on the Input Bar */}
+                    <label htmlFor="model-mode-select" className="sr-only">
+                      Model or Auto-Fallback Selector
+                    </label>
+                    <select
+                      id="model-mode-select"
+                      value={activeChat.selectedMode}
+                      onChange={(e) => updateChatMode(activeChat.id, e.target.value)}
+                      className="h-8 max-w-[190px] sm:max-w-[230px] rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    >
+                      {availableModelChoices.map((choice) => (
+                        <option key={choice.value} value={choice.value}>
+                          {choice.label}
+                        </option>
+                      ))}
+                    </select>
+
+                    {isStreaming ? (
+                      <button
+                        type="button"
+                        onClick={handleStopGenerating}
+                        aria-label="Stop generating"
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-900 dark:bg-zinc-100 px-3 text-xs font-medium text-white dark:text-zinc-900 hover:bg-zinc-800 dark:hover:bg-zinc-200 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Square className="h-3 w-3 fill-current" />
+                        <span>Stop</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleSendMessage()}
+                        disabled={!activeChat.draft.trim() && pendingAttachments.length === 0}
+                        aria-label="Send message"
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
+                      >
+                        <ArrowUp className="h-4 w-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Right Split-Screen Artifact & File Preview Drawer */}
+        {activeArtifact && (
+          <div className="fixed inset-0 z-40 lg:static lg:z-auto lg:w-[48%] xl:w-[46%] shrink-0">
+            <ArtifactPanel
+              artifact={activeArtifact}
+              chatTitle={activeChat.title}
+              onClose={() => setActiveArtifactId(null)}
+            />
+          </div>
+        )}
+      </div>
+
+      {/* Cmd/Ctrl + K Quick Command Palette */}
+      {isCommandPaletteOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Quick Command Palette"
+          onClick={() => setIsCommandPaletteOpen(false)}
+          className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-4 pt-20 backdrop-blur-[2px]"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg overflow-hidden rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#161619] shadow-2xl"
+          >
+            <div className="flex items-center gap-2 border-b border-zinc-200 dark:border-zinc-800 px-4 py-3">
+              <Search className="h-4 w-4 text-zinc-400 shrink-0" />
+              <input
+                type="text"
+                autoFocus
+                value={commandQuery}
+                onChange={(e) => setCommandQuery(e.target.value)}
+                placeholder="Jump to chat, switch tool, or open API Keys & Connectors..."
+                className="w-full bg-transparent text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setIsCommandPaletteOpen(false)}
+                aria-label="Close command palette"
+                className="rounded p-1 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="max-h-80 overflow-y-auto p-2 space-y-2 text-xs">
+              <div>
+                <div className="px-2.5 py-1 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                  Quick Actions
+                </div>
+                {[
+                  {
+                    id: 'act-new-chat',
+                    label: 'New Conversation',
+                    icon: Plus,
+                    run: () => createNewChat(),
+                  },
+                  {
+                    id: 'act-api-keys',
+                    label: 'Connect Provider Link / Manage API Keys',
+                    icon: KeyRound,
+                    run: () => setApiKeyModalOpen(true),
+                  },
+                  {
+                    id: 'act-settings',
+                    label: 'Workspace Settings & Integrations (Drive, GitHub, Canva)',
+                    icon: Settings,
+                    run: () => setSettingsModalOpen(true, 'integrations'),
+                  },
+                  {
+                    id: 'act-drive',
+                    label: 'Browse Google Drive Workspace',
+                    icon: HardDrive,
+                    run: () => setDriveModalOpen(true),
+                  },
+                ]
+                  .filter((a) =>
+                    a.label.toLowerCase().includes(commandQuery.trim().toLowerCase())
+                  )
+                  .map((action) => {
+                    const Icon = action.icon;
+                    return (
+                      <button
+                        key={action.id}
+                        type="button"
+                        onClick={() => {
+                          setIsCommandPaletteOpen(false);
+                          action.run();
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                      >
+                        <Icon className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                        <span>{action.label}</span>
+                      </button>
+                    );
+                  })}
+              </div>
+
+              <div>
+                <div className="px-2.5 py-1 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                  Switch Creation Tool
+                </div>
+                {TOOL_MODES.filter((t) =>
+                  t.name.toLowerCase().includes(commandQuery.trim().toLowerCase())
+                ).map((tool) => {
+                  const Icon = getToolIcon(tool.id);
+                  return (
+                    <button
+                      key={tool.id}
+                      type="button"
+                      onClick={() => {
+                        updateChatToolMode(activeChat.id, tool.id);
+                        setIsCommandPaletteOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    >
+                      <Icon className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+                      <span>Tool: {tool.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div>
+                <div className="px-2.5 py-1 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                  Recent Conversations
+                </div>
+                {chats
+                  .filter((c) =>
+                    c.title.toLowerCase().includes(commandQuery.trim().toLowerCase())
+                  )
+                  .slice(0, 8)
+                  .map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => {
+                        selectChat(c.id);
+                        setIsCommandPaletteOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    >
+                      <MessageSquare className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+                      <span className="truncate">{c.title}</span>
+                    </button>
+                  ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Drag-and-drop full-screen overlay */}
+      {isDragging && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-blue-600/10 backdrop-blur-[1px] border-2 border-dashed border-blue-600">
+          <div className="rounded-xl bg-white dark:bg-zinc-900 px-5 py-3 text-sm font-medium text-zinc-900 dark:text-zinc-100 shadow-lg">
+            Drop images, PDF, Word, Excel, CSV, or code files to attach
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

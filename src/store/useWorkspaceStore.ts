@@ -1,0 +1,1262 @@
+import { create } from 'zustand';
+import { INTEGRATIONS_CATALOG, PROVIDERS } from '../constants/providers';
+import {
+  getInMemoryDriveToken,
+  loadAccountKeyringFromDrive,
+  saveAccountKeyringToDrive,
+} from '../services/googleDriveService';
+import type {
+  ArtifactItem,
+  ChatMessage,
+  ChatSession,
+  CustomEndpointConfig,
+  DriveFolderMap,
+  DriveSyncedFile,
+  EndpointProtocol,
+  GenerationParams,
+  IntegrationId,
+  IntegrationState,
+  ProviderId,
+  StoredProviderKey,
+  ThemePreference,
+  ToolModeId,
+  UserProfile,
+} from '../types';
+import { detectArtifactsFromContent } from '../utils/artifactDetector';
+import { PROVIDER_FAILOVER_ORDER_DEFAULT } from '../utils/contextGuard';
+import { decryptApiKey, encryptApiKey } from '../utils/cryptoVault';
+
+const STORAGE_KEYS = {
+  CHATS: 'nou_ai_chats_v1',
+  ARTIFACTS: 'nou_ai_artifacts_v1',
+  ACTIVE_CHAT_ID: 'nou_ai_active_chat_v1',
+  THEME_PREF: 'nou_ai_theme_pref_v2',
+  GUEST_MODE: 'nou_ai_guest_mode_v1',
+  INTEGRATIONS: 'nou_ai_integrations_v1',
+  WORKSPACE_TOKEN_ALLOWANCE: 'nou_ai_ws_token_allowance_v1',
+  WORKSPACE_TOKENS_USED: 'nou_ai_ws_tokens_used_v1',
+};
+
+function vaultKey(namespace: string, field: string): string {
+  const safeNs = namespace.replace(/[^a-zA-Z0-9_-]/g, '_') || 'guest';
+  return `nou_ai_vault_${safeNs}_${field}_v2`;
+}
+
+interface AccountKeyringPayload {
+  priorityOrder: ProviderId[];
+  storedKeys: Partial<Record<ProviderId, StoredProviderKey>>;
+  customEndpoints: Record<string, CustomEndpointConfig>;
+  selectedModelsByProvider: Partial<Record<ProviderId, string>>;
+  pinProtected?: boolean;
+}
+
+function safeReadJson<T>(key: string, fallback: T): T {
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function safeWriteJson(key: string, value: unknown): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage quota overflow gracefully
+  }
+}
+
+function readVaultNamespace(namespace: string): AccountKeyringPayload {
+  return {
+    priorityOrder: safeReadJson<ProviderId[]>(
+      vaultKey(namespace, 'priority'),
+      PROVIDER_FAILOVER_ORDER_DEFAULT
+    ),
+    storedKeys: safeReadJson<Partial<Record<ProviderId, StoredProviderKey>>>(
+      vaultKey(namespace, 'keys'),
+      {}
+    ),
+    customEndpoints: safeReadJson<Record<string, CustomEndpointConfig>>(
+      vaultKey(namespace, 'custom_endpoints'),
+      {}
+    ),
+    selectedModelsByProvider: safeReadJson<Partial<Record<ProviderId, string>>>(
+      vaultKey(namespace, 'selected_models'),
+      {}
+    ),
+    pinProtected: safeReadJson<boolean>(vaultKey(namespace, 'pin_enabled'), false),
+  };
+}
+
+function writeVaultNamespace(namespace: string, data: AccountKeyringPayload): void {
+  safeWriteJson(vaultKey(namespace, 'priority'), data.priorityOrder);
+  safeWriteJson(vaultKey(namespace, 'keys'), data.storedKeys);
+  safeWriteJson(vaultKey(namespace, 'custom_endpoints'), data.customEndpoints);
+  safeWriteJson(vaultKey(namespace, 'selected_models'), data.selectedModelsByProvider);
+  if (typeof data.pinProtected === 'boolean') {
+    safeWriteJson(vaultKey(namespace, 'pin_enabled'), data.pinProtected);
+  }
+}
+
+export function resolveSystemTheme(pref: ThemePreference): 'light' | 'dark' {
+  if (pref === 'light' || pref === 'dark') return pref;
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  return 'light';
+}
+
+export function applyThemeToDocument(pref: ThemePreference): 'light' | 'dark' {
+  const resolved = resolveSystemTheme(pref);
+  if (typeof document !== 'undefined') {
+    document.documentElement.classList.toggle('dark', resolved === 'dark');
+  }
+  return resolved;
+}
+
+const DEFAULT_GENERATION_PARAMS: GenerationParams = {
+  temperature: 0.7,
+  maxOutputTokens: 4096,
+  customSystemInstructions: '',
+};
+
+function createEmptyChat(presetId = 'general', toolMode: ToolModeId = 'general'): ChatSession {
+  const now = Date.now();
+  return {
+    id: `chat-${now}-${Math.random().toString(36).slice(2, 7)}`,
+    title: 'New Conversation',
+    createdAt: now,
+    updatedAt: now,
+    pinned: false,
+    presetId,
+    toolMode,
+    selectedMode: 'auto',
+    generationParams: { ...DEFAULT_GENERATION_PARAMS },
+    messages: [],
+    draft: '',
+  };
+}
+
+function createDefaultIntegrations(): Record<IntegrationId, IntegrationState> {
+  const map = {} as Record<IntegrationId, IntegrationState>;
+  for (const item of INTEGRATIONS_CATALOG) {
+    map[item.id] = {
+      id: item.id,
+      enabled: item.category === 'google-workspace',
+      connected: false,
+    };
+  }
+  return map;
+}
+
+export type DriveSyncStatus = 'disconnected' | 'initializing' | 'synced' | 'syncing' | 'error';
+
+interface WorkspaceState {
+  // Auth & Profile
+  user: UserProfile | null;
+  hasEnteredWorkspace: boolean;
+  needsDriveReauth: boolean;
+  serverOwnerAuthorized: boolean;
+  activeVaultNamespace: string;
+  keyringSyncStatus: 'idle' | 'loading' | 'synced' | 'error';
+  driveFolders: DriveFolderMap | null;
+  driveFiles: DriveSyncedFile[];
+  driveSyncStatus: DriveSyncStatus;
+  driveError: string | null;
+
+  // Theme & Layout
+  themePreference: ThemePreference;
+  theme: 'light' | 'dark';
+  sidebarOpen: boolean;
+  activeArtifactId: string | null;
+  isApiKeyModalOpen: boolean;
+  isDriveModalOpen: boolean;
+  isSettingsModalOpen: boolean;
+  settingsTab: 'integrations' | 'api-keys' | 'appearance';
+
+  // Chats & Artifacts
+  chats: ChatSession[];
+  activeChatId: string;
+  artifacts: Record<string, ArtifactItem>;
+  isStreaming: boolean;
+
+  // Integrations
+  integrations: Record<IntegrationId, IntegrationState>;
+
+  // Multi-Provider Keys, Custom Endpoints, Priority Queue & Token Accounting
+  priorityOrder: ProviderId[];
+  storedKeys: Partial<Record<ProviderId, StoredProviderKey>>;
+  decryptedKeys: Partial<Record<ProviderId, string>>;
+  customEndpoints: Record<string, CustomEndpointConfig>;
+  decryptedCustomKeys: Record<string, string>;
+  selectedModelsByProvider: Partial<Record<ProviderId, string>>;
+  workspaceTokenAllowance: number;
+  workspaceTokensUsed: number;
+  pinProtected: boolean;
+  vaultUnlocked: boolean;
+  activePin: string;
+
+  // Actions
+  setThemePreference: (pref: ThemePreference) => void;
+  setTheme: (theme: 'light' | 'dark') => void;
+  toggleTheme: () => void;
+  syncSystemTheme: () => void;
+  setSidebarOpen: (open: boolean) => void;
+  setApiKeyModalOpen: (open: boolean) => void;
+  setDriveModalOpen: (open: boolean) => void;
+  setSettingsModalOpen: (open: boolean, tab?: 'integrations' | 'api-keys' | 'appearance') => void;
+  setActiveArtifactId: (id: string | null) => void;
+
+  enterGuestWorkspace: () => void;
+  setServerOwnerAuthorized: (authorized: boolean) => void;
+  setAuthenticatedUser: (user: UserProfile, folders?: DriveFolderMap) => void;
+  setNeedsDriveReauth: (needs: boolean, existingUser?: UserProfile | null) => void;
+  setDriveFolders: (folders: DriveFolderMap | null) => void;
+  setDriveFiles: (files: DriveSyncedFile[]) => void;
+  setDriveSyncStatus: (status: DriveSyncStatus, error?: string | null) => void;
+  resetAuthToLanding: () => void;
+
+  toggleIntegrationEnabled: (id: IntegrationId) => void;
+  connectIntegration: (id: IntegrationId, data: { accountLabel?: string; token?: string }) => void;
+  disconnectIntegration: (id: IntegrationId) => void;
+
+  createNewChat: (presetId?: string, toolMode?: ToolModeId) => string;
+  selectChat: (chatId: string) => void;
+  deleteChat: (chatId: string) => void;
+  togglePinChat: (chatId: string) => void;
+  updateChatDraft: (chatId: string, draft: string) => void;
+  updateChatPreset: (chatId: string, presetId: string) => void;
+  updateChatToolMode: (chatId: string, toolMode: ToolModeId) => void;
+  updateChatMode: (chatId: string, mode: string) => void;
+  setChatGenerationParams: (chatId: string, params: Partial<GenerationParams>) => void;
+  forkChatAtMessage: (chatId: string, messageId: string) => string;
+  truncateChatFromMessage: (chatId: string, messageId: string) => ChatMessage[];
+  updateChatDriveBackup: (chatId: string, fileId: string, link: string) => void;
+
+  appendMessage: (chatId: string, message: ChatMessage) => void;
+  updateMessageContent: (
+    chatId: string,
+    messageId: string,
+    updater: (prev: ChatMessage) => ChatMessage
+  ) => void;
+  syncArtifactsFromMessage: (chatId: string, messageId: string, content: string) => void;
+  markArtifactSyncedToDrive: (
+    artifactId: string,
+    versionNumber: number,
+    driveFileId: string,
+    driveWebViewLink: string
+  ) => void;
+  setIsStreaming: (streaming: boolean) => void;
+
+  setPriorityOrder: (order: ProviderId[]) => void;
+  setSelectedModelForProvider: (provider: ProviderId, modelId: string) => void;
+  setProviderTokenAllowance: (provider: ProviderId, allowance: number) => void;
+  addTokensToProvider: (provider: ProviderId, extraTokens: number) => void;
+  recordProviderTokenUsage: (providerOrCustomId: string, usedTokens: number) => void;
+  saveProviderKey: (
+    provider: ProviderId,
+    rawKey: string,
+    meta?: {
+      isValid?: boolean;
+      latencyMs?: number;
+      fetchedModels?: string[];
+      selectedModel?: string;
+      tokenAllowance?: number;
+    }
+  ) => Promise<void>;
+  removeProviderKey: (provider: ProviderId) => void;
+
+  saveCustomEndpoint: (input: {
+    id?: string;
+    name: string;
+    sourceUrl: string;
+    resolvedBaseUrl: string;
+    protocol: EndpointProtocol;
+    defaultModel: string;
+    availableModels: string[];
+    rawKey: string;
+    isValid?: boolean;
+    latencyMs?: number;
+    tokenAllowance?: number;
+  }) => Promise<string>;
+  removeCustomEndpoint: (id: string) => void;
+  setCustomEndpointModel: (id: string, modelId: string) => void;
+  setCustomEndpointTokenAllowance: (id: string, allowance: number) => void;
+  addTokensToCustomEndpoint: (id: string, extraTokens: number) => void;
+
+  unlockVaultWithPin: (pin: string) => Promise<boolean>;
+  enablePinProtection: (newPin: string) => Promise<void>;
+  disablePinProtection: () => Promise<void>;
+  hydrateVaultWithoutPin: () => Promise<void>;
+  switchVaultNamespace: (namespace: string) => Promise<void>;
+  syncAccountKeyringToDrive: () => Promise<void>;
+  hydrateAccountFromDrive: (
+    accessToken: string,
+    folders: DriveFolderMap,
+    profile: UserProfile
+  ) => Promise<void>;
+}
+
+const initialChatsRaw = safeReadJson<ChatSession[]>(STORAGE_KEYS.CHATS, []);
+const initialChats = (initialChatsRaw.length > 0 ? initialChatsRaw : [createEmptyChat()]).map(
+  (c) => ({
+    ...c,
+    toolMode: c.toolMode || 'general',
+    generationParams: c.generationParams ?? { ...DEFAULT_GENERATION_PARAMS },
+  })
+);
+const initialActiveChatId = safeReadJson<string>(
+  STORAGE_KEYS.ACTIVE_CHAT_ID,
+  initialChats[0].id
+);
+const resolvedActiveChatId = initialChats.some((c) => c.id === initialActiveChatId)
+  ? initialActiveChatId
+  : initialChats[0].id;
+
+const initialThemePreference = safeReadJson<ThemePreference>(STORAGE_KEYS.THEME_PREF, 'system');
+const initialResolvedTheme = applyThemeToDocument(initialThemePreference);
+
+const initialGuestEntered =
+  safeReadJson<boolean>(STORAGE_KEYS.GUEST_MODE, false) ||
+  (typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('autostart') === '1');
+
+const initialVault = readVaultNamespace('guest');
+const savedIntegrations = safeReadJson<Partial<Record<IntegrationId, IntegrationState>>>(
+  STORAGE_KEYS.INTEGRATIONS,
+  {}
+);
+const mergedIntegrations = {
+  ...createDefaultIntegrations(),
+  ...savedIntegrations,
+};
+
+function persistStateVault(state: WorkspaceState): void {
+  writeVaultNamespace(state.activeVaultNamespace, {
+    priorityOrder: state.priorityOrder,
+    storedKeys: state.storedKeys,
+    customEndpoints: state.customEndpoints,
+    selectedModelsByProvider: state.selectedModelsByProvider,
+    pinProtected: state.pinProtected,
+  });
+}
+
+export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
+  user: initialGuestEntered
+    ? { uid: 'guest', name: 'Guest Mode (Local)', email: 'local@nou.ai', isGuest: true }
+    : null,
+  hasEnteredWorkspace: initialGuestEntered,
+  needsDriveReauth: false,
+  serverOwnerAuthorized: false,
+  activeVaultNamespace: 'guest',
+  keyringSyncStatus: 'idle',
+  driveFolders: null,
+  driveFiles: [],
+  driveSyncStatus: 'disconnected',
+  driveError: null,
+
+  themePreference: initialThemePreference,
+  theme: initialResolvedTheme,
+  sidebarOpen: typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
+  activeArtifactId: null,
+  isApiKeyModalOpen: false,
+  isDriveModalOpen: false,
+  isSettingsModalOpen: false,
+  settingsTab: 'integrations',
+
+  chats: initialChats,
+  activeChatId: resolvedActiveChatId,
+  artifacts: safeReadJson<Record<string, ArtifactItem>>(STORAGE_KEYS.ARTIFACTS, {}),
+  isStreaming: false,
+
+  integrations: mergedIntegrations,
+
+  priorityOrder: initialVault.priorityOrder,
+  storedKeys: initialVault.storedKeys,
+  decryptedKeys: {},
+  customEndpoints: initialVault.customEndpoints,
+  decryptedCustomKeys: {},
+  selectedModelsByProvider: initialVault.selectedModelsByProvider,
+  workspaceTokenAllowance: safeReadJson<number>(
+    STORAGE_KEYS.WORKSPACE_TOKEN_ALLOWANCE,
+    PROVIDERS['gemini-server'].defaultTokenAllowance
+  ),
+  workspaceTokensUsed: safeReadJson<number>(STORAGE_KEYS.WORKSPACE_TOKENS_USED, 0),
+  pinProtected: Boolean(initialVault.pinProtected),
+  vaultUnlocked: !initialVault.pinProtected,
+  activePin: '',
+
+  setThemePreference: (themePreference) => {
+    const resolved = applyThemeToDocument(themePreference);
+    safeWriteJson(STORAGE_KEYS.THEME_PREF, themePreference);
+    set({ themePreference, theme: resolved });
+  },
+
+  setTheme: (theme) => {
+    get().setThemePreference(theme);
+  },
+
+  toggleTheme: () => {
+    const next = get().theme === 'light' ? 'dark' : 'light';
+    get().setThemePreference(next);
+  },
+
+  syncSystemTheme: () => {
+    if (get().themePreference === 'system') {
+      const resolved = applyThemeToDocument('system');
+      set({ theme: resolved });
+    }
+  },
+
+  setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
+  setApiKeyModalOpen: (isApiKeyModalOpen) => set({ isApiKeyModalOpen }),
+  setDriveModalOpen: (isDriveModalOpen) => set({ isDriveModalOpen }),
+  setSettingsModalOpen: (isSettingsModalOpen, tab) =>
+    set((state) => ({
+      isSettingsModalOpen,
+      settingsTab: tab ?? state.settingsTab,
+    })),
+  setActiveArtifactId: (activeArtifactId) => set({ activeArtifactId }),
+
+  enterGuestWorkspace: () => {
+    safeWriteJson(STORAGE_KEYS.GUEST_MODE, true);
+    set({
+      user: { uid: 'guest', name: 'Guest Mode (Local)', email: 'local@nou.ai', isGuest: true },
+      hasEnteredWorkspace: true,
+      needsDriveReauth: false,
+      serverOwnerAuthorized: false,
+      driveSyncStatus: 'disconnected',
+      keyringSyncStatus: 'idle',
+    });
+    void get().switchVaultNamespace('guest');
+  },
+
+  setServerOwnerAuthorized: (serverOwnerAuthorized) => set({ serverOwnerAuthorized }),
+
+  setAuthenticatedUser: (user, folders) => {
+    safeWriteJson(STORAGE_KEYS.GUEST_MODE, false);
+    const updatedIntegrations = { ...get().integrations };
+    if (!user.isGuest) {
+      for (const item of INTEGRATIONS_CATALOG) {
+        if (item.category === 'google-workspace') {
+          updatedIntegrations[item.id] = {
+            ...updatedIntegrations[item.id],
+            connected: true,
+            accountLabel: user.email,
+            lastSyncedAt: Date.now(),
+          };
+        }
+      }
+      safeWriteJson(STORAGE_KEYS.INTEGRATIONS, updatedIntegrations);
+    }
+
+    const nsChanged = !user.isGuest && get().activeVaultNamespace !== user.uid;
+
+    set({
+      user,
+      hasEnteredWorkspace: true,
+      needsDriveReauth: false,
+      driveFolders: folders ?? get().driveFolders,
+      driveSyncStatus: folders ? 'synced' : get().driveSyncStatus,
+      integrations: updatedIntegrations,
+    });
+
+    if (nsChanged) {
+      void get().switchVaultNamespace(user.uid);
+    }
+  },
+
+  setNeedsDriveReauth: (needs, existingUser) => {
+    set((state) => ({
+      needsDriveReauth: needs,
+      user: existingUser ?? state.user,
+      driveSyncStatus: needs ? 'disconnected' : state.driveSyncStatus,
+    }));
+  },
+
+  setDriveFolders: (driveFolders) => set({ driveFolders }),
+  setDriveFiles: (driveFiles) => set({ driveFiles }),
+  setDriveSyncStatus: (driveSyncStatus, driveError = null) =>
+    set({ driveSyncStatus, driveError }),
+
+  resetAuthToLanding: () => {
+    safeWriteJson(STORAGE_KEYS.GUEST_MODE, false);
+    const updatedIntegrations = { ...get().integrations };
+    for (const item of INTEGRATIONS_CATALOG) {
+      if (item.category === 'google-workspace') {
+        updatedIntegrations[item.id] = {
+          ...updatedIntegrations[item.id],
+          connected: false,
+          accountLabel: undefined,
+        };
+      }
+    }
+    safeWriteJson(STORAGE_KEYS.INTEGRATIONS, updatedIntegrations);
+    set({
+      user: null,
+      hasEnteredWorkspace: false,
+      needsDriveReauth: false,
+      serverOwnerAuthorized: false,
+      keyringSyncStatus: 'idle',
+      driveFolders: null,
+      driveFiles: [],
+      driveSyncStatus: 'disconnected',
+      driveError: null,
+      integrations: updatedIntegrations,
+      decryptedKeys: {},
+      decryptedCustomKeys: {},
+    });
+    void get().switchVaultNamespace('guest');
+  },
+
+  toggleIntegrationEnabled: (id) => {
+    const current = get().integrations[id];
+    const next = {
+      ...get().integrations,
+      [id]: { ...current, enabled: !current.enabled },
+    };
+    safeWriteJson(STORAGE_KEYS.INTEGRATIONS, next);
+    set({ integrations: next });
+  },
+
+  connectIntegration: (id, data) => {
+    const current = get().integrations[id];
+    const next = {
+      ...get().integrations,
+      [id]: {
+        ...current,
+        enabled: true,
+        connected: true,
+        accountLabel: data.accountLabel ?? current.accountLabel,
+        token: data.token ?? current.token,
+        lastSyncedAt: Date.now(),
+      },
+    };
+    safeWriteJson(STORAGE_KEYS.INTEGRATIONS, next);
+    set({ integrations: next });
+  },
+
+  disconnectIntegration: (id) => {
+    const current = get().integrations[id];
+    const next = {
+      ...get().integrations,
+      [id]: {
+        ...current,
+        connected: false,
+        accountLabel: undefined,
+        token: undefined,
+      },
+    };
+    safeWriteJson(STORAGE_KEYS.INTEGRATIONS, next);
+    set({ integrations: next });
+  },
+
+  createNewChat: (presetId = 'general', toolMode = 'general') => {
+    const chat = createEmptyChat(presetId, toolMode);
+    const chats = [chat, ...get().chats];
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    safeWriteJson(STORAGE_KEYS.ACTIVE_CHAT_ID, chat.id);
+    set({ chats, activeChatId: chat.id, activeArtifactId: null });
+    return chat.id;
+  },
+
+  selectChat: (chatId) => {
+    safeWriteJson(STORAGE_KEYS.ACTIVE_CHAT_ID, chatId);
+    const artifacts = Object.values(get().artifacts).filter((a) => a.chatId === chatId);
+    set({
+      activeChatId: chatId,
+      activeArtifactId: artifacts.length > 0 ? artifacts[artifacts.length - 1].id : null,
+    });
+  },
+
+  deleteChat: (chatId) => {
+    const remaining = get().chats.filter((c) => c.id !== chatId);
+    const nextChats = remaining.length > 0 ? remaining : [createEmptyChat()];
+    const nextActiveId =
+      get().activeChatId === chatId ? nextChats[0].id : get().activeChatId;
+    safeWriteJson(STORAGE_KEYS.CHATS, nextChats);
+    safeWriteJson(STORAGE_KEYS.ACTIVE_CHAT_ID, nextActiveId);
+    set({ chats: nextChats, activeChatId: nextActiveId });
+  },
+
+  togglePinChat: (chatId) => {
+    const chats = get().chats.map((c) =>
+      c.id === chatId ? { ...c, pinned: !c.pinned } : c
+    );
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    set({ chats });
+  },
+
+  updateChatDraft: (chatId, draft) => {
+    const chats = get().chats.map((c) => (c.id === chatId ? { ...c, draft } : c));
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    set({ chats });
+  },
+
+  updateChatPreset: (chatId, presetId) => {
+    const chats = get().chats.map((c) => (c.id === chatId ? { ...c, presetId } : c));
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    set({ chats });
+  },
+
+  updateChatToolMode: (chatId, toolMode) => {
+    const chats = get().chats.map((c) => (c.id === chatId ? { ...c, toolMode } : c));
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    set({ chats });
+  },
+
+  updateChatMode: (chatId, selectedMode) => {
+    const chats = get().chats.map((c) =>
+      c.id === chatId ? { ...c, selectedMode } : c
+    );
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    set({ chats });
+  },
+
+  setChatGenerationParams: (chatId, params) => {
+    const chats = get().chats.map((c) =>
+      c.id === chatId
+        ? {
+            ...c,
+            generationParams: {
+              ...(c.generationParams ?? DEFAULT_GENERATION_PARAMS),
+              ...params,
+            },
+          }
+        : c
+    );
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    set({ chats });
+  },
+
+  forkChatAtMessage: (chatId, messageId) => {
+    const source = get().chats.find((c) => c.id === chatId);
+    if (!source) return chatId;
+    const idx = source.messages.findIndex((m) => m.id === messageId);
+    const slicedMessages = idx >= 0 ? source.messages.slice(0, idx + 1) : [...source.messages];
+    const now = Date.now();
+    const forkedChat: ChatSession = {
+      ...source,
+      id: `chat-${now}-${Math.random().toString(36).slice(2, 7)}`,
+      title: `${source.title.replace(/\s+\(Fork\)$/, '')} (Fork)`,
+      createdAt: now,
+      updatedAt: now,
+      pinned: false,
+      driveBackupFileId: undefined,
+      driveBackupLink: undefined,
+      messages: slicedMessages.map((m) => ({ ...m })),
+      draft: '',
+    };
+    const chats = [forkedChat, ...get().chats];
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    safeWriteJson(STORAGE_KEYS.ACTIVE_CHAT_ID, forkedChat.id);
+    set({ chats, activeChatId: forkedChat.id, activeArtifactId: null });
+    return forkedChat.id;
+  },
+
+  truncateChatFromMessage: (chatId, messageId) => {
+    let remainingBefore: ChatMessage[] = [];
+    const chats = get().chats.map((c) => {
+      if (c.id !== chatId) return c;
+      const idx = c.messages.findIndex((m) => m.id === messageId);
+      if (idx < 0) {
+        remainingBefore = c.messages;
+        return c;
+      }
+      remainingBefore = c.messages.slice(0, idx);
+      return {
+        ...c,
+        updatedAt: Date.now(),
+        messages: remainingBefore,
+      };
+    });
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    set({ chats });
+    return remainingBefore;
+  },
+
+  updateChatDriveBackup: (chatId, fileId, link) => {
+    const chats = get().chats.map((c) =>
+      c.id === chatId
+        ? {
+            ...c,
+            driveBackupFileId: fileId,
+            driveBackupLink: link,
+            lastSyncedAt: Date.now(),
+          }
+        : c
+    );
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    set({ chats });
+  },
+
+  appendMessage: (chatId, message) => {
+    const chats = get().chats.map((c) => {
+      if (c.id !== chatId) return c;
+      const isFirstUserMsg = c.messages.length === 0 && message.role === 'user';
+      const nextTitle = isFirstUserMsg
+        ? message.content.trim().slice(0, 48) ||
+          message.attachments?.[0]?.name ||
+          'New Conversation'
+        : c.title;
+      return {
+        ...c,
+        title: nextTitle,
+        updatedAt: Date.now(),
+        messages: [...c.messages, message],
+      };
+    });
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    set({ chats });
+  },
+
+  updateMessageContent: (chatId, messageId, updater) => {
+    const chats = get().chats.map((c) => {
+      if (c.id !== chatId) return c;
+      return {
+        ...c,
+        updatedAt: Date.now(),
+        messages: c.messages.map((m) => (m.id === messageId ? updater(m) : m)),
+      };
+    });
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    set({ chats });
+  },
+
+  syncArtifactsFromMessage: (chatId, messageId, content) => {
+    const candidates = detectArtifactsFromContent(content);
+    if (candidates.length === 0) return;
+
+    const existingArtifacts = { ...get().artifacts };
+    const messageArtifactIds: string[] = [];
+    let lastUpdatedArtifactId: string | null = null;
+
+    for (const candidate of candidates) {
+      const matchingExisting = Object.values(existingArtifacts).find(
+        (a) =>
+          a.chatId === chatId &&
+          a.messageId !== messageId &&
+          a.kind === candidate.kind &&
+          a.title.toLowerCase() === candidate.title.toLowerCase()
+      );
+
+      if (matchingExisting) {
+        const nextVersionNum = matchingExisting.versions.length + 1;
+        const alreadySameContent =
+          matchingExisting.versions[matchingExisting.versions.length - 1]?.content ===
+          candidate.content;
+        if (!alreadySameContent) {
+          existingArtifacts[matchingExisting.id] = {
+            ...matchingExisting,
+            versions: [
+              ...matchingExisting.versions,
+              {
+                version: nextVersionNum,
+                title: candidate.title,
+                kind: candidate.kind,
+                language: candidate.language,
+                content: candidate.content,
+                tableData: candidate.tableData,
+                createdAt: Date.now(),
+              },
+            ],
+            activeVersion: nextVersionNum,
+          };
+        }
+        messageArtifactIds.push(matchingExisting.id);
+        lastUpdatedArtifactId = matchingExisting.id;
+      } else {
+        const artifactId = `art-${messageId}-${candidate.key}`;
+        existingArtifacts[artifactId] = {
+          id: artifactId,
+          chatId,
+          messageId,
+          title: candidate.title,
+          kind: candidate.kind,
+          language: candidate.language,
+          versions: [
+            {
+              version: 1,
+              title: candidate.title,
+              kind: candidate.kind,
+              language: candidate.language,
+              content: candidate.content,
+              tableData: candidate.tableData,
+              createdAt: Date.now(),
+            },
+          ],
+          activeVersion: 1,
+        };
+        messageArtifactIds.push(artifactId);
+        lastUpdatedArtifactId = artifactId;
+      }
+    }
+
+    const chats = get().chats.map((c) =>
+      c.id === chatId
+        ? {
+            ...c,
+            messages: c.messages.map((m) =>
+              m.id === messageId ? { ...m, artifactIds: messageArtifactIds } : m
+            ),
+          }
+        : c
+    );
+
+    safeWriteJson(STORAGE_KEYS.ARTIFACTS, existingArtifacts);
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    set({
+      artifacts: existingArtifacts,
+      chats,
+      activeArtifactId: lastUpdatedArtifactId ?? get().activeArtifactId,
+    });
+  },
+
+  markArtifactSyncedToDrive: (artifactId, versionNumber, driveFileId, driveWebViewLink) => {
+    const existing = get().artifacts[artifactId];
+    if (!existing) return;
+    const updated: ArtifactItem = {
+      ...existing,
+      versions: existing.versions.map((v) =>
+        v.version === versionNumber ? { ...v, driveFileId, driveWebViewLink } : v
+      ),
+    };
+    const nextArtifacts = { ...get().artifacts, [artifactId]: updated };
+    safeWriteJson(STORAGE_KEYS.ARTIFACTS, nextArtifacts);
+    set({ artifacts: nextArtifacts });
+  },
+
+  setIsStreaming: (isStreaming) => set({ isStreaming }),
+
+  setPriorityOrder: (priorityOrder) => {
+    set({ priorityOrder });
+    persistStateVault(get());
+    void get().syncAccountKeyringToDrive();
+  },
+
+  setSelectedModelForProvider: (provider, modelId) => {
+    const next = { ...get().selectedModelsByProvider, [provider]: modelId };
+    set({ selectedModelsByProvider: next });
+    persistStateVault(get());
+    void get().syncAccountKeyringToDrive();
+  },
+
+  setProviderTokenAllowance: (provider, allowance) => {
+    const clean = Math.max(0, Math.round(allowance));
+    if (provider === 'gemini-server') {
+      safeWriteJson(STORAGE_KEYS.WORKSPACE_TOKEN_ALLOWANCE, clean);
+      set({ workspaceTokenAllowance: clean });
+      return;
+    }
+    const existing = get().storedKeys[provider];
+    if (!existing) return;
+    const nextStored = {
+      ...get().storedKeys,
+      [provider]: { ...existing, tokenAllowance: clean },
+    };
+    set({ storedKeys: nextStored });
+    persistStateVault(get());
+  },
+
+  addTokensToProvider: (provider, extraTokens) => {
+    if (provider === 'gemini-server') {
+      const next = get().workspaceTokenAllowance + extraTokens;
+      safeWriteJson(STORAGE_KEYS.WORKSPACE_TOKEN_ALLOWANCE, next);
+      set({ workspaceTokenAllowance: next });
+      return;
+    }
+    const existing = get().storedKeys[provider];
+    if (!existing) return;
+    const currentAllowance =
+      existing.tokenAllowance ?? PROVIDERS[provider].defaultTokenAllowance;
+    const nextStored = {
+      ...get().storedKeys,
+      [provider]: { ...existing, tokenAllowance: currentAllowance + extraTokens },
+    };
+    set({ storedKeys: nextStored });
+    persistStateVault(get());
+  },
+
+  recordProviderTokenUsage: (providerOrCustomId, usedTokens) => {
+    if (usedTokens <= 0) return;
+    if (providerOrCustomId === 'gemini-server') {
+      const next = get().workspaceTokensUsed + usedTokens;
+      safeWriteJson(STORAGE_KEYS.WORKSPACE_TOKENS_USED, next);
+      set({ workspaceTokensUsed: next });
+      return;
+    }
+
+    const customEp = get().customEndpoints[providerOrCustomId];
+    if (customEp) {
+      const nextCustom = {
+        ...get().customEndpoints,
+        [providerOrCustomId]: {
+          ...customEp,
+          tokensUsed: (customEp.tokensUsed ?? 0) + usedTokens,
+        },
+      };
+      set({ customEndpoints: nextCustom });
+      persistStateVault(get());
+      return;
+    }
+
+    const pid = providerOrCustomId as ProviderId;
+    const existing = get().storedKeys[pid];
+    if (!existing) return;
+    const nextStored = {
+      ...get().storedKeys,
+      [pid]: {
+        ...existing,
+        tokensUsed: (existing.tokensUsed ?? 0) + usedTokens,
+      },
+    };
+    set({ storedKeys: nextStored });
+    persistStateVault(get());
+  },
+
+  saveProviderKey: async (provider, rawKey, meta) => {
+    const pin = get().pinProtected ? get().activePin : undefined;
+    const encrypted = await encryptApiKey(rawKey.trim(), pin);
+    const prevEntry = get().storedKeys[provider];
+    const storedEntry: StoredProviderKey = {
+      provider,
+      ...encrypted,
+      isValid: meta?.isValid ?? prevEntry?.isValid,
+      lastTestedAt: meta?.isValid ? Date.now() : prevEntry?.lastTestedAt,
+      lastLatencyMs: meta?.latencyMs ?? prevEntry?.lastLatencyMs,
+      fetchedModels: meta?.fetchedModels ?? prevEntry?.fetchedModels,
+      selectedModel: meta?.selectedModel ?? prevEntry?.selectedModel,
+      tokenAllowance:
+        meta?.tokenAllowance ??
+        prevEntry?.tokenAllowance ??
+        PROVIDERS[provider].defaultTokenAllowance,
+      tokensUsed: prevEntry?.tokensUsed ?? 0,
+    };
+
+    const nextStored = { ...get().storedKeys, [provider]: storedEntry };
+    const nextDecrypted = { ...get().decryptedKeys, [provider]: rawKey.trim() };
+
+    set({ storedKeys: nextStored, decryptedKeys: nextDecrypted });
+    if (meta?.selectedModel) {
+      const nextModels = { ...get().selectedModelsByProvider, [provider]: meta.selectedModel };
+      set({ selectedModelsByProvider: nextModels });
+    }
+    persistStateVault(get());
+    void get().syncAccountKeyringToDrive();
+  },
+
+  removeProviderKey: (provider) => {
+    const nextStored = { ...get().storedKeys };
+    const nextDecrypted = { ...get().decryptedKeys };
+    delete nextStored[provider];
+    delete nextDecrypted[provider];
+    set({ storedKeys: nextStored, decryptedKeys: nextDecrypted });
+    persistStateVault(get());
+    void get().syncAccountKeyringToDrive();
+  },
+
+  saveCustomEndpoint: async (input) => {
+    const id = input.id || `ep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const pin = get().pinProtected ? get().activePin : undefined;
+    const encrypted = await encryptApiKey(input.rawKey.trim(), pin);
+    const prev = get().customEndpoints[id];
+
+    const entry: CustomEndpointConfig = {
+      id,
+      name: input.name.trim() || 'Custom Provider',
+      sourceUrl: input.sourceUrl.trim(),
+      resolvedBaseUrl: input.resolvedBaseUrl.trim(),
+      protocol: input.protocol,
+      defaultModel: input.defaultModel.trim() || input.availableModels[0] || 'gpt-4o-mini',
+      availableModels:
+        input.availableModels.length > 0
+          ? input.availableModels
+          : [input.defaultModel.trim() || 'gpt-4o-mini'],
+      ...encrypted,
+      isValid: input.isValid ?? prev?.isValid,
+      lastTestedAt: input.isValid ? Date.now() : prev?.lastTestedAt,
+      lastLatencyMs: input.latencyMs ?? prev?.lastLatencyMs,
+      tokenAllowance: input.tokenAllowance ?? prev?.tokenAllowance ?? 500_000,
+      tokensUsed: prev?.tokensUsed ?? 0,
+    };
+
+    const nextCustom = { ...get().customEndpoints, [id]: entry };
+    const nextDecryptedCustom = { ...get().decryptedCustomKeys, [id]: input.rawKey.trim() };
+    set({ customEndpoints: nextCustom, decryptedCustomKeys: nextDecryptedCustom });
+    persistStateVault(get());
+    void get().syncAccountKeyringToDrive();
+    return id;
+  },
+
+  removeCustomEndpoint: (id) => {
+    const nextCustom = { ...get().customEndpoints };
+    const nextDecryptedCustom = { ...get().decryptedCustomKeys };
+    delete nextCustom[id];
+    delete nextDecryptedCustom[id];
+    set({ customEndpoints: nextCustom, decryptedCustomKeys: nextDecryptedCustom });
+    persistStateVault(get());
+    void get().syncAccountKeyringToDrive();
+  },
+
+  setCustomEndpointModel: (id, modelId) => {
+    const existing = get().customEndpoints[id];
+    if (!existing) return;
+    const nextCustom = {
+      ...get().customEndpoints,
+      [id]: { ...existing, defaultModel: modelId },
+    };
+    set({ customEndpoints: nextCustom });
+    persistStateVault(get());
+    void get().syncAccountKeyringToDrive();
+  },
+
+  setCustomEndpointTokenAllowance: (id, allowance) => {
+    const existing = get().customEndpoints[id];
+    if (!existing) return;
+    const nextCustom = {
+      ...get().customEndpoints,
+      [id]: { ...existing, tokenAllowance: Math.max(0, Math.round(allowance)) },
+    };
+    set({ customEndpoints: nextCustom });
+    persistStateVault(get());
+  },
+
+  addTokensToCustomEndpoint: (id, extraTokens) => {
+    const existing = get().customEndpoints[id];
+    if (!existing) return;
+    const nextCustom = {
+      ...get().customEndpoints,
+      [id]: {
+        ...existing,
+        tokenAllowance: (existing.tokenAllowance ?? 500_000) + extraTokens,
+      },
+    };
+    set({ customEndpoints: nextCustom });
+    persistStateVault(get());
+  },
+
+  unlockVaultWithPin: async (pin) => {
+    const stored = get().storedKeys;
+    const customStored = get().customEndpoints;
+    const decrypted: Partial<Record<ProviderId, string>> = {};
+    const decryptedCustom: Record<string, string> = {};
+
+    try {
+      for (const [provider, payload] of Object.entries(stored) as Array<
+        [ProviderId, StoredProviderKey]
+      >) {
+        if (payload) {
+          decrypted[provider] = await decryptApiKey(payload, pin);
+        }
+      }
+      for (const [id, ep] of Object.entries(customStored)) {
+        if (ep) {
+          decryptedCustom[id] = await decryptApiKey(ep, pin);
+        }
+      }
+      set({
+        decryptedKeys: decrypted,
+        decryptedCustomKeys: decryptedCustom,
+        vaultUnlocked: true,
+        activePin: pin,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  },
+
+  enablePinProtection: async (newPin) => {
+    const decrypted = get().decryptedKeys;
+    const nextStored: Partial<Record<ProviderId, StoredProviderKey>> = {};
+    for (const [provider, raw] of Object.entries(decrypted) as Array<[ProviderId, string]>) {
+      if (raw) {
+        const enc = await encryptApiKey(raw, newPin);
+        const existingMeta = get().storedKeys[provider];
+        nextStored[provider] = {
+          ...existingMeta,
+          provider,
+          ...enc,
+        };
+      }
+    }
+
+    const decryptedCustom = get().decryptedCustomKeys;
+    const nextCustom: Record<string, CustomEndpointConfig> = {};
+    for (const [id, ep] of Object.entries(get().customEndpoints)) {
+      const raw = decryptedCustom[id];
+      if (ep && raw) {
+        const enc = await encryptApiKey(raw, newPin);
+        nextCustom[id] = { ...ep, ...enc };
+      } else if (ep) {
+        nextCustom[id] = ep;
+      }
+    }
+
+    set({
+      storedKeys: nextStored,
+      customEndpoints: nextCustom,
+      pinProtected: true,
+      vaultUnlocked: true,
+      activePin: newPin,
+    });
+    persistStateVault(get());
+  },
+
+  disablePinProtection: async () => {
+    const decrypted = get().decryptedKeys;
+    const nextStored: Partial<Record<ProviderId, StoredProviderKey>> = {};
+    for (const [provider, raw] of Object.entries(decrypted) as Array<[ProviderId, string]>) {
+      if (raw) {
+        const enc = await encryptApiKey(raw);
+        const existingMeta = get().storedKeys[provider];
+        nextStored[provider] = {
+          ...existingMeta,
+          provider,
+          ...enc,
+        };
+      }
+    }
+
+    const decryptedCustom = get().decryptedCustomKeys;
+    const nextCustom: Record<string, CustomEndpointConfig> = {};
+    for (const [id, ep] of Object.entries(get().customEndpoints)) {
+      const raw = decryptedCustom[id];
+      if (ep && raw) {
+        const enc = await encryptApiKey(raw);
+        nextCustom[id] = { ...ep, ...enc };
+      } else if (ep) {
+        nextCustom[id] = ep;
+      }
+    }
+
+    set({
+      storedKeys: nextStored,
+      customEndpoints: nextCustom,
+      pinProtected: false,
+      vaultUnlocked: true,
+      activePin: '',
+    });
+    persistStateVault(get());
+  },
+
+  hydrateVaultWithoutPin: async () => {
+    if (get().pinProtected) return;
+    const stored = get().storedKeys;
+    const decrypted: Partial<Record<ProviderId, string>> = {};
+    for (const [provider, payload] of Object.entries(stored) as Array<
+      [ProviderId, StoredProviderKey]
+    >) {
+      if (payload) {
+        try {
+          decrypted[provider] = await decryptApiKey(payload);
+        } catch {
+          // Skip corrupted key
+        }
+      }
+    }
+
+    const decryptedCustom: Record<string, string> = {};
+    for (const [id, ep] of Object.entries(get().customEndpoints)) {
+      if (ep?.encryptedKey) {
+        try {
+          decryptedCustom[id] = await decryptApiKey(ep);
+        } catch {
+          // Skip corrupted custom key
+        }
+      }
+    }
+
+    set({
+      decryptedKeys: decrypted,
+      decryptedCustomKeys: decryptedCustom,
+      vaultUnlocked: true,
+    });
+  },
+
+  switchVaultNamespace: async (namespace) => {
+    const payload = readVaultNamespace(namespace);
+    set({
+      activeVaultNamespace: namespace,
+      priorityOrder: payload.priorityOrder,
+      storedKeys: payload.storedKeys,
+      customEndpoints: payload.customEndpoints,
+      selectedModelsByProvider: payload.selectedModelsByProvider,
+      decryptedKeys: {},
+      decryptedCustomKeys: {},
+      pinProtected: Boolean(payload.pinProtected),
+      vaultUnlocked: !payload.pinProtected,
+      activePin: '',
+    });
+    await get().hydrateVaultWithoutPin();
+  },
+
+  syncAccountKeyringToDrive: async () => {
+    const { user, driveFolders } = get();
+    const token = getInMemoryDriveToken();
+    if (!user || user.isGuest || !token || !driveFolders) return;
+
+    try {
+      await saveAccountKeyringToDrive({
+        accessToken: token,
+        folders: driveFolders,
+        accountEmail: user.email,
+        payload: {
+          priorityOrder: get().priorityOrder,
+          storedKeys: get().storedKeys,
+          customEndpoints: get().customEndpoints,
+          selectedModelsByProvider: get().selectedModelsByProvider,
+        },
+      });
+      set({ keyringSyncStatus: 'synced' });
+    } catch {
+      set({ keyringSyncStatus: 'error' });
+    }
+  },
+
+  hydrateAccountFromDrive: async (accessToken, folders, profile) => {
+    if (profile.isGuest) return;
+    set({ keyringSyncStatus: 'loading' });
+    try {
+      const remote = await loadAccountKeyringFromDrive<AccountKeyringPayload>({
+        accessToken,
+        folders,
+      });
+      if (!remote) {
+        set({ keyringSyncStatus: 'synced' });
+        return;
+      }
+
+      const mergedStoredKeys = {
+        ...remote.storedKeys,
+        ...get().storedKeys,
+      };
+      const mergedCustomEndpoints = {
+        ...(remote.customEndpoints || {}),
+        ...get().customEndpoints,
+      };
+      const mergedSelectedModels = {
+        ...(remote.selectedModelsByProvider || {}),
+        ...get().selectedModelsByProvider,
+      };
+      const mergedPriority =
+        remote.priorityOrder?.length ? remote.priorityOrder : get().priorityOrder;
+
+      set({
+        priorityOrder: mergedPriority,
+        storedKeys: mergedStoredKeys,
+        customEndpoints: mergedCustomEndpoints,
+        selectedModelsByProvider: mergedSelectedModels,
+        keyringSyncStatus: 'synced',
+      });
+      persistStateVault(get());
+      await get().hydrateVaultWithoutPin();
+    } catch {
+      set({ keyringSyncStatus: 'error' });
+    }
+  },
+}));

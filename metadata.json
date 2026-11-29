@@ -1,0 +1,6 @@
+{
+  "name": "Nou AI",
+  "description": "Multi-provider AI workspace with smart auto-failover, live Artifact previews, client-side Excel/Word/PDF generation, and automated Google Drive sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

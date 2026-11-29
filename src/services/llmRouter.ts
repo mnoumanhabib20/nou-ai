@@ -1,0 +1,1029 @@
+import { PROVIDERS } from '../constants/providers';
+import type {
+  Attachment,
+  ChatMessage,
+  CustomEndpointConfig,
+  EndpointProtocol,
+  FailoverNotice,
+  ModelOption,
+  ProviderId,
+} from '../types';
+import {
+  describeFailoverReason,
+  guardContextWindow,
+  shouldFailoverStatus,
+} from '../utils/contextGuard';
+import { getFirebaseIdToken } from './googleDriveService';
+
+export interface RouteStreamOptions {
+  messages: ChatMessage[];
+  systemPrompt: string;
+  selectedMode: 'auto' | string; // 'auto', `${provider}:${model}`, or `custom:${endpointId}:${model}`
+  priorityOrder: ProviderId[];
+  decryptedKeys: Partial<Record<ProviderId, string>>;
+  selectedModelsByProvider: Partial<Record<ProviderId, string>>;
+  allowServerOwnerGemini: boolean;
+  customEndpoints?: CustomEndpointConfig[];
+  decryptedCustomKeys?: Record<string, string>;
+  temperature?: number;
+  maxOutputTokens?: number;
+  signal?: AbortSignal;
+  onToken: (
+    chunk: string,
+    activeProvider: ProviderId | string,
+    activeModel: string,
+    activeProviderLabel: string
+  ) => void;
+  onFailover?: (notice: FailoverNotice) => void;
+}
+
+export interface RouteStreamResult {
+  fullText: string;
+  providerUsed: ProviderId | string;
+  providerLabel: string;
+  modelUsed: string;
+  failoverNotice?: FailoverNotice;
+}
+
+interface CandidateEntry {
+  kind: 'builtin' | 'custom';
+  providerId: ProviderId | string;
+  providerLabel: string;
+  model: string;
+  contextWindow: number;
+  supportsVision: boolean;
+  customEndpoint?: CustomEndpointConfig;
+  customApiKey?: string;
+}
+
+function getModelMetadata(provider: ProviderId, modelId: string): ModelOption {
+  const config = PROVIDERS[provider];
+  const found = config.availableModels.find((m) => m.id === modelId);
+  if (found) return found;
+  return {
+    id: modelId,
+    label: modelId,
+    provider,
+    contextWindow: 64000,
+    supportsVision:
+      provider === 'gemini' ||
+      provider === 'gemini-server' ||
+      provider === 'openai' ||
+      provider === 'anthropic',
+    inputCostPer1M: 0.5,
+    outputCostPer1M: 1.5,
+  };
+}
+
+function hasImageAttachments(messages: ChatMessage[]): boolean {
+  return messages.some((m) => m.attachments?.some((a) => a.kind === 'image'));
+}
+
+function formatMessageTextWithAttachments(msg: ChatMessage): string {
+  const docAttachments = (msg.attachments ?? []).filter(
+    (a) => a.kind !== 'image' && a.extractedText
+  );
+  if (docAttachments.length === 0) return msg.content;
+
+  const attachedBlocks = docAttachments
+    .map(
+      (att) =>
+        `\n\n--- Attached File: ${att.name} (${att.mimeType}) ---\n${att.extractedText}\n--- End of ${att.name} ---`
+    )
+    .join('');
+  return `${msg.content}${attachedBlocks}`;
+}
+
+function parseDataUrl(dataUrl: string): { mimeType: string; data: string } {
+  const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+  if (match) {
+    return { mimeType: match[1], data: match[2] };
+  }
+  return { mimeType: 'image/png', data: dataUrl };
+}
+
+class ProviderHttpError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function streamServerGemini(params: {
+  model: string;
+  systemPrompt: string;
+  messages: ChatMessage[];
+  temperature?: number;
+  maxOutputTokens?: number;
+  signal?: AbortSignal;
+  onChunk: (text: string) => void;
+}): Promise<string> {
+  const idToken = await getFirebaseIdToken();
+  if (!idToken) {
+    throw new ProviderHttpError(
+      'Sign in with your Google workspace account or connect an API key to chat.',
+      401
+    );
+  }
+
+  const contents = params.messages.map((msg) => {
+    const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
+    for (const att of msg.attachments ?? []) {
+      if (att.kind === 'image' && att.base64Data) {
+        parts.push({ inlineData: parseDataUrl(att.base64Data) });
+      }
+    }
+    const textBody = formatMessageTextWithAttachments(msg);
+    if (textBody) {
+      parts.push({ text: textBody });
+    }
+    return {
+      role: msg.role === 'assistant' ? 'model' : 'user',
+      parts,
+    };
+  });
+
+  const res = await fetch('/api/gemini/stream', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({
+      model: params.model,
+      systemInstruction: params.systemPrompt,
+      contents,
+      temperature: params.temperature,
+      maxOutputTokens: params.maxOutputTokens,
+    }),
+    signal: params.signal,
+  });
+
+  if (!res.ok) {
+    const errJson = await res.json().catch(() => ({ error: res.statusText }));
+    throw new ProviderHttpError(errJson.error || 'Server Gemini error', res.status);
+  }
+
+  return readSseTextStream(
+    res,
+    (parsed) => {
+      if (parsed.error) {
+        throw new ProviderHttpError(String(parsed.error), Number(parsed.status) || 500);
+      }
+      return typeof parsed.text === 'string' ? parsed.text : '';
+    },
+    params.onChunk
+  );
+}
+
+async function streamByokGemini(params: {
+  apiKey: string;
+  baseUrl?: string;
+  model: string;
+  systemPrompt: string;
+  messages: ChatMessage[];
+  temperature?: number;
+  maxOutputTokens?: number;
+  signal?: AbortSignal;
+  onChunk: (text: string) => void;
+}): Promise<string> {
+  const contents = params.messages.map((msg) => {
+    const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
+    for (const att of msg.attachments ?? []) {
+      if (att.kind === 'image' && att.base64Data) {
+        parts.push({ inlineData: parseDataUrl(att.base64Data) });
+      }
+    }
+    const textBody = formatMessageTextWithAttachments(msg);
+    if (textBody) parts.push({ text: textBody });
+    return {
+      role: msg.role === 'assistant' ? 'model' : 'user',
+      parts,
+    };
+  });
+
+  const base = (
+    params.baseUrl || 'https://generativelanguage.googleapis.com/v1beta'
+  ).replace(/\/+$/, '');
+  const url = `${base}/models/${encodeURIComponent(
+    params.model
+  )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(params.apiKey)}`;
+
+  const generationConfig: Record<string, number> = {};
+  if (typeof params.temperature === 'number') generationConfig.temperature = params.temperature;
+  if (typeof params.maxOutputTokens === 'number') {
+    generationConfig.maxOutputTokens = params.maxOutputTokens;
+  }
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      systemInstruction: params.systemPrompt
+        ? { parts: [{ text: params.systemPrompt }] }
+        : undefined,
+      contents,
+      generationConfig: Object.keys(generationConfig).length > 0 ? generationConfig : undefined,
+    }),
+    signal: params.signal,
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => res.statusText);
+    throw new ProviderHttpError(errText, res.status);
+  }
+
+  return readSseTextStream(
+    res,
+    (parsed) => {
+      const candidates = parsed.candidates as
+        | Array<{ content?: { parts?: Array<{ text?: string }> } }>
+        | undefined;
+      return candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+    },
+    params.onChunk
+  );
+}
+
+async function streamOpenAiCompatible(params: {
+  provider: 'openai' | 'groq' | 'openrouter' | 'deepseek' | 'custom';
+  customBaseUrl?: string;
+  apiKey: string;
+  model: string;
+  systemPrompt: string;
+  messages: ChatMessage[];
+  supportsVision: boolean;
+  temperature?: number;
+  maxOutputTokens?: number;
+  signal?: AbortSignal;
+  onChunk: (text: string) => void;
+}): Promise<string> {
+  const openAiMessages: Array<{
+    role: 'system' | 'user' | 'assistant';
+    content: string | Array<{ type: string; text?: string; image_url?: { url: string } }>;
+  }> = [];
+
+  if (params.systemPrompt) {
+    openAiMessages.push({ role: 'system', content: params.systemPrompt });
+  }
+
+  for (const msg of params.messages) {
+    const role = msg.role === 'assistant' ? 'assistant' : 'user';
+    const images = (msg.attachments ?? []).filter((a) => a.kind === 'image' && a.base64Data);
+    const textBody = formatMessageTextWithAttachments(msg);
+
+    if (params.supportsVision && images.length > 0 && role === 'user') {
+      const contentParts: Array<{ type: string; text?: string; image_url?: { url: string } }> = [
+        { type: 'text', text: textBody || 'Analyze the attached image(s).' },
+        ...images.map((img) => ({
+          type: 'image_url',
+          image_url: { url: img.base64Data! },
+        })),
+      ];
+      openAiMessages.push({ role, content: contentParts });
+    } else {
+      openAiMessages.push({ role, content: textBody });
+    }
+  }
+
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${params.apiKey}`,
+  };
+  if (params.provider === 'openrouter' || params.customBaseUrl?.includes('openrouter.ai')) {
+    headers['HTTP-Referer'] = window.location.origin;
+    headers['X-Title'] = 'Nou AI';
+  }
+
+  const requestBody: Record<string, unknown> = {
+    model: params.model,
+    messages: openAiMessages,
+    stream: true,
+  };
+  if (typeof params.temperature === 'number') requestBody.temperature = params.temperature;
+  if (typeof params.maxOutputTokens === 'number') requestBody.max_tokens = params.maxOutputTokens;
+
+  const isCustom = Boolean(params.customBaseUrl);
+  const res = await fetch(isCustom ? '/api/llm/custom-proxy' : '/api/llm/proxy', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(
+      isCustom
+        ? {
+            baseUrl: params.customBaseUrl,
+            endpointPath: '/chat/completions',
+            method: 'POST',
+            headers,
+            body: requestBody,
+          }
+        : {
+            provider: params.provider,
+            endpointPath: '/chat/completions',
+            method: 'POST',
+            headers,
+            body: requestBody,
+          }
+    ),
+    signal: params.signal,
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => res.statusText);
+    throw new ProviderHttpError(errText, res.status);
+  }
+
+  return readSseTextStream(
+    res,
+    (parsed) => {
+      const choices = parsed.choices as
+        | Array<{ delta?: { content?: string } }>
+        | undefined;
+      return choices?.[0]?.delta?.content ?? '';
+    },
+    params.onChunk
+  );
+}
+
+async function streamAnthropic(params: {
+  apiKey: string;
+  customBaseUrl?: string;
+  model: string;
+  systemPrompt: string;
+  messages: ChatMessage[];
+  temperature?: number;
+  maxOutputTokens?: number;
+  signal?: AbortSignal;
+  onChunk: (text: string) => void;
+}): Promise<string> {
+  const anthropicMessages = params.messages.map((msg) => {
+    const role = msg.role === 'assistant' ? 'assistant' : 'user';
+    const images = (msg.attachments ?? []).filter((a) => a.kind === 'image' && a.base64Data);
+    const textBody = formatMessageTextWithAttachments(msg);
+
+    if (images.length > 0 && role === 'user') {
+      const parts: Array<Record<string, unknown>> = images.map((img) => {
+        const parsed = parseDataUrl(img.base64Data!);
+        return {
+          type: 'image',
+          source: {
+            type: 'base64',
+            media_type: parsed.mimeType,
+            data: parsed.data,
+          },
+        };
+      });
+      parts.push({ type: 'text', text: textBody || 'Analyze the attached image(s).' });
+      return { role, content: parts };
+    }
+
+    return { role, content: textBody };
+  });
+
+  const isCustom = Boolean(params.customBaseUrl);
+  const requestBody: Record<string, unknown> = {
+    model: params.model,
+    max_tokens: params.maxOutputTokens ?? 4096,
+    system: params.systemPrompt || undefined,
+    messages: anthropicMessages,
+    stream: true,
+  };
+  if (typeof params.temperature === 'number') requestBody.temperature = params.temperature;
+
+  const res = await fetch(isCustom ? '/api/llm/custom-proxy' : '/api/llm/proxy', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(
+      isCustom
+        ? {
+            baseUrl: params.customBaseUrl,
+            endpointPath: '/messages',
+            method: 'POST',
+            headers: {
+              'x-api-key': params.apiKey,
+              'anthropic-version': '2023-06-01',
+            },
+            body: requestBody,
+          }
+        : {
+            provider: 'anthropic',
+            endpointPath: '/messages',
+            method: 'POST',
+            headers: {
+              'x-api-key': params.apiKey,
+              'anthropic-version': '2023-06-01',
+            },
+            body: requestBody,
+          }
+    ),
+    signal: params.signal,
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => res.statusText);
+    throw new ProviderHttpError(errText, res.status);
+  }
+
+  return readSseTextStream(
+    res,
+    (parsed) => {
+      if (parsed.type === 'content_block_delta') {
+        const delta = parsed.delta as { text?: string } | undefined;
+        return delta?.text ?? '';
+      }
+      return '';
+    },
+    params.onChunk
+  );
+}
+
+async function readSseTextStream(
+  res: Response,
+  extractText: (parsed: Record<string, unknown>) => string,
+  onChunk: (text: string) => void
+): Promise<string> {
+  if (!res.body) {
+    throw new Error('Streaming response body unavailable');
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let fullText = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? '';
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) continue;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+
+      try {
+        const parsed = JSON.parse(payload) as Record<string, unknown>;
+        const deltaText = extractText(parsed);
+        if (deltaText) {
+          fullText += deltaText;
+          onChunk(deltaText);
+        }
+      } catch {
+        // Ignore partial non-JSON SSE keepalive frames
+      }
+    }
+  }
+
+  return fullText;
+}
+
+/**
+ * Resolves the ordered execution queue of (provider, model) candidates.
+ * Strictly isolates Guest sessions from the owner's server Gemini key.
+ */
+function buildCandidateQueue(options: RouteStreamOptions): CandidateEntry[] {
+  const needsVision = hasImageAttachments(options.messages);
+  const queue: CandidateEntry[] = [];
+  const customList = options.customEndpoints ?? [];
+  const customKeys = options.decryptedCustomKeys ?? {};
+
+  const canUseBuiltIn = (p: ProviderId) => {
+    if (p === 'gemini-server') return options.allowServerOwnerGemini;
+    return Boolean(options.decryptedKeys[p]?.trim());
+  };
+
+  if (options.selectedMode !== 'auto' && options.selectedMode.includes(':')) {
+    if (options.selectedMode.startsWith('custom:')) {
+      const withoutPrefix = options.selectedMode.slice(7);
+      const sepIdx = withoutPrefix.indexOf(':');
+      const endpointId = sepIdx >= 0 ? withoutPrefix.slice(0, sepIdx) : withoutPrefix;
+      const model = sepIdx >= 0 ? withoutPrefix.slice(sepIdx + 1) : '';
+      const ep = customList.find((c) => c.id === endpointId);
+      const epKey = customKeys[endpointId]?.trim();
+      if (ep && epKey) {
+        queue.push({
+          kind: 'custom',
+          providerId: ep.id,
+          providerLabel: ep.name,
+          model: model || ep.defaultModel,
+          contextWindow: ep.protocol === 'gemini' ? 1_000_000 : 128_000,
+          supportsVision: ep.protocol !== 'openai-compatible' || /vision|gpt-4o|gemini|claude/i.test(model || ep.defaultModel),
+          customEndpoint: ep,
+          customApiKey: epKey,
+        });
+      }
+    } else {
+      const [rawProvider, ...rest] = options.selectedMode.split(':');
+      const provider = rawProvider as ProviderId;
+      const model = rest.join(':');
+      if (PROVIDERS[provider] && canUseBuiltIn(provider)) {
+        const meta = getModelMetadata(provider, model);
+        if (!needsVision || meta.supportsVision) {
+          queue.push({
+            kind: 'builtin',
+            providerId: provider,
+            providerLabel: PROVIDERS[provider].shortName,
+            model,
+            contextWindow: meta.contextWindow,
+            supportsVision: meta.supportsVision,
+          });
+        }
+      }
+    }
+  }
+
+  for (const provider of options.priorityOrder) {
+    if (!canUseBuiltIn(provider)) continue;
+    const config = PROVIDERS[provider];
+    let model = options.selectedModelsByProvider[provider] || config.defaultModel;
+    let meta = getModelMetadata(provider, model);
+
+    if (needsVision && !meta.supportsVision) {
+      const visionModel = config.availableModels.find((m) => m.supportsVision);
+      if (!visionModel) continue;
+      model = visionModel.id;
+      meta = visionModel;
+    }
+
+    if (!queue.some((q) => q.kind === 'builtin' && q.providerId === provider && q.model === model)) {
+      queue.push({
+        kind: 'builtin',
+        providerId: provider,
+        providerLabel: config.shortName,
+        model,
+        contextWindow: meta.contextWindow,
+        supportsVision: meta.supportsVision,
+      });
+    }
+  }
+
+  // Include connected custom link+key endpoints in fallback rotation
+  for (const ep of customList) {
+    const epKey = customKeys[ep.id]?.trim();
+    if (!epKey) continue;
+    const model = ep.defaultModel;
+    const supportsVision =
+      ep.protocol === 'gemini' ||
+      ep.protocol === 'anthropic' ||
+      /vision|gpt-4o|gemini|claude|grok/i.test(model);
+    if (needsVision && !supportsVision) continue;
+    if (!queue.some((q) => q.kind === 'custom' && q.providerId === ep.id)) {
+      queue.push({
+        kind: 'custom',
+        providerId: ep.id,
+        providerLabel: ep.name,
+        model,
+        contextWindow: ep.protocol === 'gemini' ? 1_000_000 : 128_000,
+        supportsVision,
+        customEndpoint: ep,
+        customApiKey: epKey,
+      });
+    }
+  }
+
+  return queue;
+}
+
+/**
+ * Executes streaming LLM generation with transparent Context Window Guarding
+ * and seamless auto-failover across both built-in and custom link-connected keys.
+ */
+export async function streamWithAutoFailover(
+  options: RouteStreamOptions
+): Promise<RouteStreamResult> {
+  const queue = buildCandidateQueue(options);
+
+  if (queue.length === 0) {
+    throw new Error(
+      'No API key is configured for this session. Add an API key (or paste any provider link + API key) in API Keys & Connectors, or sign in with Google to load your saved account keys.'
+    );
+  }
+
+  let lastError: Error | null = null;
+  let initialAttempt: { provider: string; model: string; reason: string } | null = null;
+
+  for (let i = 0; i < queue.length; i++) {
+    const candidate = queue[i];
+
+    const guarded = guardContextWindow(
+      options.messages,
+      options.systemPrompt,
+      candidate.contextWindow
+    );
+    const effectiveSystem = guarded.summaryNote
+      ? `${options.systemPrompt}\n\n${guarded.summaryNote}`
+      : options.systemPrompt;
+
+    let failoverNotice: FailoverNotice | undefined;
+    if (initialAttempt) {
+      failoverNotice = {
+        fromProvider: initialAttempt.provider,
+        fromModel: initialAttempt.model,
+        toProvider: candidate.providerId,
+        toModel: candidate.model,
+        reason: initialAttempt.reason,
+      };
+      options.onFailover?.(failoverNotice);
+    }
+
+    let streamedAnyToken = false;
+
+    try {
+      let fullText = '';
+      const onChunk = (chunk: string) => {
+        streamedAnyToken = true;
+        options.onToken(chunk, candidate.providerId, candidate.model, candidate.providerLabel);
+      };
+
+      if (candidate.kind === 'custom' && candidate.customEndpoint && candidate.customApiKey) {
+        const ep = candidate.customEndpoint;
+        if (ep.protocol === 'gemini') {
+          fullText = await streamByokGemini({
+            apiKey: candidate.customApiKey,
+            baseUrl: ep.resolvedBaseUrl,
+            model: candidate.model,
+            systemPrompt: effectiveSystem,
+            messages: guarded.trimmedMessages,
+            temperature: options.temperature,
+            maxOutputTokens: options.maxOutputTokens,
+            signal: options.signal,
+            onChunk,
+          });
+        } else if (ep.protocol === 'anthropic') {
+          fullText = await streamAnthropic({
+            apiKey: candidate.customApiKey,
+            customBaseUrl: ep.resolvedBaseUrl,
+            model: candidate.model,
+            systemPrompt: effectiveSystem,
+            messages: guarded.trimmedMessages,
+            temperature: options.temperature,
+            maxOutputTokens: options.maxOutputTokens,
+            signal: options.signal,
+            onChunk,
+          });
+        } else {
+          fullText = await streamOpenAiCompatible({
+            provider: 'custom',
+            customBaseUrl: ep.resolvedBaseUrl,
+            apiKey: candidate.customApiKey,
+            model: candidate.model,
+            systemPrompt: effectiveSystem,
+            messages: guarded.trimmedMessages,
+            supportsVision: candidate.supportsVision,
+            temperature: options.temperature,
+            maxOutputTokens: options.maxOutputTokens,
+            signal: options.signal,
+            onChunk,
+          });
+        }
+      } else if (candidate.providerId === 'gemini-server') {
+        fullText = await streamServerGemini({
+          model: candidate.model,
+          systemPrompt: effectiveSystem,
+          messages: guarded.trimmedMessages,
+          temperature: options.temperature,
+          maxOutputTokens: options.maxOutputTokens,
+          signal: options.signal,
+          onChunk,
+        });
+      } else if (candidate.providerId === 'gemini') {
+        fullText = await streamByokGemini({
+          apiKey: options.decryptedKeys.gemini!,
+          model: candidate.model,
+          systemPrompt: effectiveSystem,
+          messages: guarded.trimmedMessages,
+          temperature: options.temperature,
+          maxOutputTokens: options.maxOutputTokens,
+          signal: options.signal,
+          onChunk,
+        });
+      } else if (candidate.providerId === 'anthropic') {
+        fullText = await streamAnthropic({
+          apiKey: options.decryptedKeys.anthropic!,
+          model: candidate.model,
+          systemPrompt: effectiveSystem,
+          messages: guarded.trimmedMessages,
+          temperature: options.temperature,
+          maxOutputTokens: options.maxOutputTokens,
+          signal: options.signal,
+          onChunk,
+        });
+      } else {
+        const pId = candidate.providerId as 'openai' | 'groq' | 'openrouter' | 'deepseek';
+        fullText = await streamOpenAiCompatible({
+          provider: pId,
+          apiKey: options.decryptedKeys[pId]!,
+          model: candidate.model,
+          systemPrompt: effectiveSystem,
+          messages: guarded.trimmedMessages,
+          supportsVision: candidate.supportsVision,
+          temperature: options.temperature,
+          maxOutputTokens: options.maxOutputTokens,
+          signal: options.signal,
+          onChunk,
+        });
+      }
+
+      return {
+        fullText,
+        providerUsed: candidate.providerId,
+        providerLabel: candidate.providerLabel,
+        modelUsed: candidate.model,
+        failoverNotice,
+      };
+    } catch (err: unknown) {
+      if (options.signal?.aborted) {
+        throw err;
+      }
+
+      const status = err instanceof ProviderHttpError ? err.status : 0;
+      const message = err instanceof Error ? err.message : String(err);
+      lastError = err instanceof Error ? err : new Error(message);
+
+      const hasNextCandidate = i < queue.length - 1;
+      const canFailover =
+        !streamedAnyToken &&
+        hasNextCandidate &&
+        (shouldFailoverStatus(status, message) || candidate.providerId === 'gemini-server');
+
+      if (canFailover) {
+        if (!initialAttempt) {
+          initialAttempt = {
+            provider: candidate.providerId,
+            model: candidate.model,
+            reason: describeFailoverReason(candidate.providerLabel, status, message),
+          };
+        }
+        continue;
+      }
+
+      throw lastError;
+    }
+  }
+
+  throw lastError ?? new Error('All configured AI providers failed.');
+}
+
+/**
+ * Tests a provider's API connection (both owner-only Workspace Gemini and BYOK keys),
+ * measures roundtrip latency, and fetches available models.
+ */
+export async function testProviderApiKey(
+  provider: ProviderId,
+  apiKey: string
+): Promise<{ valid: boolean; models: string[]; latencyMs?: number; error?: string }> {
+  const start = performance.now();
+
+  if (provider === 'gemini-server') {
+    try {
+      const idToken = await getFirebaseIdToken();
+      if (!idToken) {
+        return {
+          valid: false,
+          models: [],
+          error: 'Sign in with Google first (Guest mode cannot access owner workspace key).',
+        };
+      }
+      const res = await fetch('/api/gemini/test', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        models?: string[];
+        latencyMs?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        return {
+          valid: false,
+          models: [],
+          error: data.error || `Server returned HTTP ${res.status}`,
+        };
+      }
+      return {
+        valid: true,
+        models: data.models ?? PROVIDERS['gemini-server'].availableModels.map((m) => m.id),
+        latencyMs: data.latencyMs ?? Math.round(performance.now() - start),
+      };
+    } catch (err: unknown) {
+      return {
+        valid: false,
+        models: [],
+        error: err instanceof Error ? err.message : 'Unable to reach Workspace Gemini endpoint',
+      };
+    }
+  }
+
+  const trimmedKey = apiKey.trim();
+  if (!trimmedKey) {
+    return { valid: false, models: [], error: 'API key cannot be empty.' };
+  }
+
+  try {
+    if (provider === 'gemini') {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(
+          trimmedKey
+        )}`
+      );
+      if (!res.ok) {
+        return { valid: false, models: [], error: `Gemini returned HTTP ${res.status}` };
+      }
+      const data = (await res.json()) as {
+        models?: Array<{ name: string; supportedGenerationMethods?: string[] }>;
+      };
+      const models = (data.models ?? [])
+        .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
+        .map((m) => m.name.replace(/^models\//, ''))
+        .slice(0, 15);
+      return {
+        valid: true,
+        models,
+        latencyMs: Math.round(performance.now() - start),
+      };
+    }
+
+    if (provider === 'anthropic') {
+      const res = await fetch('/api/llm/proxy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'anthropic',
+          endpointPath: '/models',
+          method: 'GET',
+          headers: {
+            'x-api-key': trimmedKey,
+            'anthropic-version': '2023-06-01',
+          },
+        }),
+      });
+      if (!res.ok) {
+        return { valid: false, models: [], error: `Anthropic returned HTTP ${res.status}` };
+      }
+      const data = (await res.json()) as { data?: Array<{ id: string }> };
+      const models = (data.data ?? []).map((m) => m.id).slice(0, 15);
+      return {
+        valid: true,
+        models: models.length > 0 ? models : PROVIDERS.anthropic.availableModels.map((m) => m.id),
+        latencyMs: Math.round(performance.now() - start),
+      };
+    }
+
+    if (
+      provider === 'openai' ||
+      provider === 'groq' ||
+      provider === 'openrouter' ||
+      provider === 'deepseek'
+    ) {
+      const res = await fetch('/api/llm/proxy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider,
+          endpointPath: '/models',
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${trimmedKey}`,
+          },
+        }),
+      });
+      if (!res.ok) {
+        return { valid: false, models: [], error: `Provider returned HTTP ${res.status}` };
+      }
+      const data = (await res.json()) as { data?: Array<{ id: string }> };
+      const models = (data.data ?? []).map((m) => m.id).slice(0, 20);
+      return {
+        valid: true,
+        models,
+        latencyMs: Math.round(performance.now() - start),
+      };
+    }
+
+    return { valid: false, models: [], error: 'Unknown provider' };
+  } catch (err: unknown) {
+    return {
+      valid: false,
+      models: [],
+      error: err instanceof Error ? err.message : 'Network error while validating key',
+    };
+  }
+}
+
+/**
+ * Tests any user-connected provider link (Gemini / Anthropic / OpenAI-compatible HTTPS API)
+ * and fetches available models.
+ */
+export async function testCustomEndpoint(params: {
+  resolvedBaseUrl: string;
+  protocol: EndpointProtocol;
+  apiKey: string;
+}): Promise<{ valid: boolean; models: string[]; latencyMs?: number; error?: string }> {
+  const start = performance.now();
+  const trimmedKey = params.apiKey.trim();
+  if (!trimmedKey) {
+    return { valid: false, models: [], error: 'API key cannot be empty.' };
+  }
+
+  try {
+    const cleanBase = params.resolvedBaseUrl.replace(/\/+$/, '');
+    if (params.protocol === 'gemini') {
+      const res = await fetch(
+        `${cleanBase}/models?key=${encodeURIComponent(trimmedKey)}`
+      );
+      if (!res.ok) {
+        return {
+          valid: false,
+          models: [],
+          error: `Endpoint returned HTTP ${res.status}. Verify your Google AI Studio key.`,
+        };
+      }
+      const data = (await res.json()) as {
+        models?: Array<{ name: string; supportedGenerationMethods?: string[] }>;
+      };
+      const models = (data.models ?? [])
+        .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
+        .map((m) => m.name.replace(/^models\//, ''))
+        .slice(0, 20);
+      return {
+        valid: true,
+        models: models.length > 0 ? models : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+        latencyMs: Math.round(performance.now() - start),
+      };
+    }
+
+    if (params.protocol === 'anthropic') {
+      const res = await fetch('/api/llm/custom-proxy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: cleanBase,
+          endpointPath: '/models',
+          method: 'GET',
+          headers: {
+            'x-api-key': trimmedKey,
+            'anthropic-version': '2023-06-01',
+          },
+        }),
+      });
+      if (!res.ok) {
+        return {
+          valid: false,
+          models: [],
+          error: `Endpoint returned HTTP ${res.status}. Check API key.`,
+        };
+      }
+      const data = (await res.json()) as { data?: Array<{ id: string }> };
+      const models = (data.data ?? []).map((m) => m.id).slice(0, 20);
+      return {
+        valid: true,
+        models:
+          models.length > 0 ? models : ['claude-3-5-sonnet-latest', 'claude-3-5-haiku-latest'],
+        latencyMs: Math.round(performance.now() - start),
+      };
+    }
+
+    const res = await fetch('/api/llm/custom-proxy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        baseUrl: cleanBase,
+        endpointPath: '/models',
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${trimmedKey}`,
+        },
+      }),
+    });
+
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => null) as { error?: string } | null;
+      return {
+        valid: false,
+        models: [],
+        error: errJson?.error || `Provider returned HTTP ${res.status}. Verify link & key.`,
+      };
+    }
+
+    const data = (await res.json()) as { data?: Array<{ id: string }> };
+    const models = (data.data ?? []).map((m) => m.id).slice(0, 25);
+    return {
+      valid: true,
+      models,
+      latencyMs: Math.round(performance.now() - start),
+    };
+  } catch (err: unknown) {
+    return {
+      valid: false,
+      models: [],
+      error: err instanceof Error ? err.message : 'Unable to connect to provider endpoint.',
+    };
+  }
+}
+
+export function attachmentsHaveImages(attachments: Attachment[]): boolean {
+  return attachments.some((a) => a.kind === 'image');
+}
