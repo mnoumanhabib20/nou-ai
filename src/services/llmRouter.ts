@@ -15,6 +15,11 @@ import {
   guardContextWindow,
   shouldFailoverStatus,
 } from '../utils/contextGuard';
+import {
+  extractStreamPayloadError,
+  parseSseJsonLine,
+  sanitizeGeminiTurns,
+} from '../utils/streamHelpers';
 import { getFirebaseIdToken } from './googleDriveService';
 
 export interface RouteStreamOptions {
@@ -124,18 +129,22 @@ const DIRECT_PROVIDER_BASES: Record<string, string> = {
   deepseek: 'https://api.deepseek.com/v1',
 };
 
-function mapThinkingLevelString(level?: ThinkingLevelOption): string | undefined {
+function mapThinkingLevelString(
+  level: ThinkingLevelOption | undefined,
+  model: string
+): string | undefined {
+  const isFlashLite = model === 'gemini-3.1-flash-lite';
   switch (level) {
     case 'low':
-      return 'LOW';
+      return isFlashLite ? 'MINIMAL' : 'LOW';
     case 'medium':
-      return 'MEDIUM';
+      return isFlashLite ? 'LOW' : 'MEDIUM';
     case 'high':
       return 'HIGH';
     case 'astra':
       return 'XHIGH';
     default:
-      return undefined;
+      return isFlashLite ? 'MINIMAL' : 'LOW';
   }
 }
 
@@ -163,6 +172,74 @@ async function fetchWithStaticFallback(
   }
 }
 
+function buildGeminiContents(messages: ChatMessage[]) {
+  const rawTurns = messages
+    .filter((msg) => !msg.isError)
+    .map((msg) => {
+      const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
+      for (const att of msg.attachments ?? []) {
+        if (att.kind === 'image' && att.base64Data) {
+          parts.push({ inlineData: parseDataUrl(att.base64Data) });
+        }
+      }
+      const textBody = formatMessageTextWithAttachments(msg);
+      if (textBody) {
+        parts.push({ text: textBody });
+      }
+      return {
+        role: (msg.role === 'assistant' ? 'model' : 'user') as 'user' | 'model',
+        parts,
+      };
+    });
+  return sanitizeGeminiTurns(rawTurns);
+}
+
+function createAttemptSignal(
+  externalSignal?: AbortSignal,
+  timeoutMs = 28000
+): {
+  signal: AbortSignal;
+  markActive: () => void;
+  didTimeout: () => boolean;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const markActive = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const cleanup = () => {
+    markActive();
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  };
+
+  return {
+    signal: controller.signal,
+    markActive,
+    didTimeout: () => timedOut,
+    cleanup,
+  };
+}
+
 async function streamServerGemini(params: {
   model: string;
   systemPrompt: string;
@@ -183,67 +260,71 @@ async function streamServerGemini(params: {
     );
   }
 
-  const contents = params.messages.map((msg) => {
-    const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
-    for (const att of msg.attachments ?? []) {
-      if (att.kind === 'image' && att.base64Data) {
-        parts.push({ inlineData: parseDataUrl(att.base64Data) });
-      }
-    }
-    const textBody = formatMessageTextWithAttachments(msg);
-    if (textBody) {
-      parts.push({ text: textBody });
-    }
-    return {
-      role: msg.role === 'assistant' ? 'model' : 'user',
-      parts,
-    };
-  });
+  const contents = buildGeminiContents(params.messages);
+  const attempt = createAttemptSignal(params.signal);
 
-  const res = await fetch('/api/gemini/stream', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
-    body: JSON.stringify({
-      model: params.model,
-      systemInstruction: params.systemPrompt,
-      contents,
-      temperature: params.temperature,
-      maxOutputTokens: params.maxOutputTokens,
-      thinkingLevel: params.thinkingLevel,
-      enableSearch: params.enableSearch,
-    }),
-    signal: params.signal,
-  });
+  try {
+    const res = await fetch('/api/gemini/stream', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        model: params.model,
+        systemInstruction: params.systemPrompt,
+        contents,
+        temperature: params.temperature,
+        maxOutputTokens: params.maxOutputTokens,
+        thinkingLevel: params.thinkingLevel,
+        enableSearch: params.enableSearch,
+      }),
+      signal: attempt.signal,
+    });
 
-  const ct = res.headers.get('content-type') || '';
-  if (res.status === 404 || ct.includes('text/html')) {
-    throw new ProviderHttpError(
-      'Static hosting detected: add your Google AI Studio API key in API Keys & Connectors to chat directly from the browser.',
-      404
+    const ct = res.headers.get('content-type') || '';
+    if (res.status === 404 || ct.includes('text/html')) {
+      throw new ProviderHttpError(
+        'Static hosting detected: add your Google AI Studio API key in API Keys & Connectors to chat directly from the browser.',
+        404
+      );
+    }
+
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => ({ error: res.statusText }));
+      throw new ProviderHttpError(errJson.error || 'Server Gemini error', res.status);
+    }
+
+    return await readSseTextStream(
+      res,
+      (parsed) => {
+        const err = extractStreamPayloadError(parsed);
+        if (err) {
+          throw new ProviderHttpError(err.message, err.status);
+        }
+        if (Array.isArray(parsed.groundingSources) && params.onGrounding) {
+          params.onGrounding(parsed.groundingSources as GroundingSource[]);
+        }
+        return typeof parsed.text === 'string' ? parsed.text : '';
+      },
+      (chunk) => {
+        attempt.markActive();
+        params.onChunk(chunk);
+      },
+      attempt.markActive,
+      params.signal
     );
+  } catch (err: unknown) {
+    if (attempt.didTimeout() && !params.signal?.aborted) {
+      throw new ProviderHttpError(
+        'Gemini connection timed out before receiving a response. Check your network or API key.',
+        504
+      );
+    }
+    throw err;
+  } finally {
+    attempt.cleanup();
   }
-
-  if (!res.ok) {
-    const errJson = await res.json().catch(() => ({ error: res.statusText }));
-    throw new ProviderHttpError(errJson.error || 'Server Gemini error', res.status);
-  }
-
-  return readSseTextStream(
-    res,
-    (parsed) => {
-      if (parsed.error) {
-        throw new ProviderHttpError(String(parsed.error), Number(parsed.status) || 500);
-      }
-      if (Array.isArray(parsed.groundingSources) && params.onGrounding) {
-        params.onGrounding(parsed.groundingSources as GroundingSource[]);
-      }
-      return typeof parsed.text === 'string' ? parsed.text : '';
-    },
-    params.onChunk
-  );
 }
 
 async function streamByokGemini(params: {
@@ -260,20 +341,7 @@ async function streamByokGemini(params: {
   onChunk: (text: string) => void;
   onGrounding?: (sources: GroundingSource[]) => void;
 }): Promise<string> {
-  const contents = params.messages.map((msg) => {
-    const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
-    for (const att of msg.attachments ?? []) {
-      if (att.kind === 'image' && att.base64Data) {
-        parts.push({ inlineData: parseDataUrl(att.base64Data) });
-      }
-    }
-    const textBody = formatMessageTextWithAttachments(msg);
-    if (textBody) parts.push({ text: textBody });
-    return {
-      role: msg.role === 'assistant' ? 'model' : 'user',
-      parts,
-    };
-  });
+  const contents = buildGeminiContents(params.messages);
 
   let effectiveModel = params.model;
   if (params.thinkingLevel === 'astra' && effectiveModel !== 'gemini-4-neon') {
@@ -283,79 +351,135 @@ async function streamByokGemini(params: {
   const base = (
     params.baseUrl || 'https://generativelanguage.googleapis.com/v1beta'
   ).replace(/\/+$/, '');
-  const url = `${base}/models/${encodeURIComponent(
-    effectiveModel
-  )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(params.apiKey)}`;
 
-  const isGemini4 = effectiveModel.startsWith('gemini-4');
-  const supportsThinking =
-    effectiveModel.startsWith('gemini-3') || effectiveModel.startsWith('gemini-4');
+  const runDirectStream = async (modelName: string): Promise<string> => {
+    const url = `${base}/models/${encodeURIComponent(
+      modelName
+    )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(params.apiKey)}`;
 
-  const generationConfig: Record<string, unknown> = {};
-  if (!isGemini4 && typeof params.temperature === 'number') {
-    generationConfig.temperature = params.temperature;
-  }
-  if (typeof params.maxOutputTokens === 'number') {
-    generationConfig.maxOutputTokens = params.maxOutputTokens;
-  }
-  const mappedLevel = mapThinkingLevelString(params.thinkingLevel);
-  if (supportsThinking && mappedLevel) {
-    generationConfig.thinkingConfig = { thinkingLevel: mappedLevel };
-  }
+    const isGemini4 = modelName.startsWith('gemini-4');
+    const isGemini3Or4 =
+      modelName.startsWith('gemini-3') || modelName.startsWith('gemini-4');
+    const isGemini25 = modelName.startsWith('gemini-2.5');
 
-  const bodyPayload: Record<string, unknown> = {
-    systemInstruction: params.systemPrompt
-      ? { parts: [{ text: params.systemPrompt }] }
-      : undefined,
-    contents,
-    generationConfig: Object.keys(generationConfig).length > 0 ? generationConfig : undefined,
-  };
-  if (params.enableSearch !== false) {
-    bodyPayload.tools = [{ googleSearch: {} }];
-  }
+    const generationConfig: Record<string, unknown> = {};
+    if (!isGemini4 && typeof params.temperature === 'number') {
+      generationConfig.temperature = params.temperature;
+    }
+    if (typeof params.maxOutputTokens === 'number') {
+      generationConfig.maxOutputTokens = params.maxOutputTokens;
+    }
+    const mappedLevel = mapThinkingLevelString(params.thinkingLevel, modelName);
+    if (isGemini3Or4 && mappedLevel) {
+      generationConfig.thinkingConfig = { thinkingLevel: mappedLevel };
+    } else if (isGemini25) {
+      const budget =
+        params.thinkingLevel === 'high' || params.thinkingLevel === 'astra'
+          ? 4096
+          : params.thinkingLevel === 'medium'
+          ? 512
+          : 0;
+      generationConfig.thinkingConfig = { thinkingBudget: budget };
+    }
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(bodyPayload),
-    signal: params.signal,
-  });
+    const bodyPayload: Record<string, unknown> = {
+      systemInstruction: params.systemPrompt
+        ? { parts: [{ text: params.systemPrompt }] }
+        : undefined,
+      contents,
+      generationConfig: Object.keys(generationConfig).length > 0 ? generationConfig : undefined,
+    };
+    if (params.enableSearch === true) {
+      bodyPayload.tools = [{ googleSearch: {} }];
+    }
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => res.statusText);
-    throw new ProviderHttpError(errText, res.status);
-  }
+    const attempt = createAttemptSignal(params.signal);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyPayload),
+        signal: attempt.signal,
+      });
 
-  const collected = new Map<string, GroundingSource>();
-  const text = await readSseTextStream(
-    res,
-    (parsed) => {
-      const candidates = parsed.candidates as
-        | Array<{
-            content?: { parts?: Array<{ text?: string }> };
-            groundingMetadata?: {
-              groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
-            };
-          }>
-        | undefined;
-      const chunks = candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-      for (const ch of chunks) {
-        if (ch.web?.uri) {
-          collected.set(ch.web.uri, {
-            url: ch.web.uri,
-            title: ch.web.title || ch.web.uri,
-          });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => res.statusText);
+        let parsedErrMsg = errText;
+        try {
+          const parsed = JSON.parse(errText) as Record<string, unknown>;
+          const normalized = extractStreamPayloadError(parsed);
+          if (normalized?.message) parsedErrMsg = normalized.message;
+        } catch {
+          // Keep raw error text
         }
+        throw new ProviderHttpError(parsedErrMsg || res.statusText, res.status);
       }
-      return candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
-    },
-    params.onChunk
-  );
 
-  if (collected.size > 0 && params.onGrounding) {
-    params.onGrounding(Array.from(collected.values()).slice(0, 8));
+      const collected = new Map<string, GroundingSource>();
+      const text = await readSseTextStream(
+        res,
+        (parsed) => {
+          const err = extractStreamPayloadError(parsed);
+          if (err) {
+            throw new ProviderHttpError(err.message, err.status);
+          }
+          const candidates = parsed.candidates as
+            | Array<{
+                content?: { parts?: Array<{ text?: string }> };
+                groundingMetadata?: {
+                  groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+                };
+              }>
+            | undefined;
+          const chunks = candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+          for (const ch of chunks) {
+            if (ch.web?.uri) {
+              collected.set(ch.web.uri, {
+                url: ch.web.uri,
+                title: ch.web.title || ch.web.uri,
+              });
+            }
+          }
+          return candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+        },
+        (chunk) => {
+          attempt.markActive();
+          params.onChunk(chunk);
+        },
+        attempt.markActive,
+        params.signal
+      );
+
+      if (collected.size > 0 && params.onGrounding) {
+        params.onGrounding(Array.from(collected.values()).slice(0, 8));
+      }
+      return text;
+    } catch (err: unknown) {
+      if (attempt.didTimeout() && !params.signal?.aborted) {
+        throw new ProviderHttpError(
+          'Gemini API request timed out before receiving a response.',
+          504
+        );
+      }
+      throw err;
+    } finally {
+      attempt.cleanup();
+    }
+  };
+
+  try {
+    return await runDirectStream(effectiveModel);
+  } catch (err: unknown) {
+    if (
+      !params.signal?.aborted &&
+      effectiveModel === 'gemini-3.1-flash-lite' &&
+      err instanceof ProviderHttpError &&
+      (err.status === 404 || err.status === 503 || err.status === 504)
+    ) {
+      return await runDirectStream('gemini-4-hydrogen');
+    }
+    throw err;
   }
-  return text;
 }
 
 async function streamOpenAiCompatible(params: {
@@ -381,9 +505,11 @@ async function streamOpenAiCompatible(params: {
   }
 
   for (const msg of params.messages) {
+    if (msg.isError) continue;
     const role = msg.role === 'assistant' ? 'assistant' : 'user';
     const images = (msg.attachments ?? []).filter((a) => a.kind === 'image' && a.base64Data);
     const textBody = formatMessageTextWithAttachments(msg);
+    if (!textBody.trim() && images.length === 0) continue;
 
     if (params.supportsVision && images.length > 0 && role === 'user') {
       const contentParts: Array<{ type: string; text?: string; image_url?: { url: string } }> = [
@@ -420,50 +546,69 @@ async function streamOpenAiCompatible(params: {
     /\/+$/,
     ''
   );
-  const res = await fetchWithStaticFallback(
-    isCustom ? '/api/llm/custom-proxy' : '/api/llm/proxy',
-    `${directBase}/chat/completions`,
-    isCustom
-      ? {
-          baseUrl: params.customBaseUrl,
-          endpointPath: '/chat/completions',
-          method: 'POST',
-          headers,
-          body: requestBody,
-        }
-      : {
-          provider: params.provider,
-          endpointPath: '/chat/completions',
-          method: 'POST',
-          headers,
-          body: requestBody,
+  const attempt = createAttemptSignal(params.signal);
+  try {
+    const res = await fetchWithStaticFallback(
+      isCustom ? '/api/llm/custom-proxy' : '/api/llm/proxy',
+      `${directBase}/chat/completions`,
+      isCustom
+        ? {
+            baseUrl: params.customBaseUrl,
+            endpointPath: '/chat/completions',
+            method: 'POST',
+            headers,
+            body: requestBody,
+          }
+        : {
+            provider: params.provider,
+            endpointPath: '/chat/completions',
+            method: 'POST',
+            headers,
+            body: requestBody,
+          },
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...headers,
         },
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...headers,
-      },
-      body: JSON.stringify(requestBody),
-      signal: params.signal,
+        body: JSON.stringify(requestBody),
+        signal: attempt.signal,
+      }
+    );
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => res.statusText);
+      throw new ProviderHttpError(errText, res.status);
     }
-  );
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => res.statusText);
-    throw new ProviderHttpError(errText, res.status);
+    return await readSseTextStream(
+      res,
+      (parsed) => {
+        const err = extractStreamPayloadError(parsed);
+        if (err) {
+          throw new ProviderHttpError(err.message, err.status);
+        }
+        const choices = parsed.choices as
+          | Array<{ delta?: { content?: string } }>
+          | undefined;
+        return choices?.[0]?.delta?.content ?? '';
+      },
+      (chunk) => {
+        attempt.markActive();
+        params.onChunk(chunk);
+      },
+      attempt.markActive,
+      params.signal
+    );
+  } catch (err: unknown) {
+    if (attempt.didTimeout() && !params.signal?.aborted) {
+      throw new ProviderHttpError('Provider request timed out before streaming started.', 504);
+    }
+    throw err;
+  } finally {
+    attempt.cleanup();
   }
-
-  return readSseTextStream(
-    res,
-    (parsed) => {
-      const choices = parsed.choices as
-        | Array<{ delta?: { content?: string } }>
-        | undefined;
-      return choices?.[0]?.delta?.content ?? '';
-    },
-    params.onChunk
-  );
 }
 
 async function streamAnthropic(params: {
@@ -477,29 +622,33 @@ async function streamAnthropic(params: {
   signal?: AbortSignal;
   onChunk: (text: string) => void;
 }): Promise<string> {
-  const anthropicMessages = params.messages.map((msg) => {
-    const role = msg.role === 'assistant' ? 'assistant' : 'user';
-    const images = (msg.attachments ?? []).filter((a) => a.kind === 'image' && a.base64Data);
-    const textBody = formatMessageTextWithAttachments(msg);
+  const anthropicMessages = params.messages
+    .filter((msg) => !msg.isError)
+    .map((msg): { role: string; content: string | Array<Record<string, unknown>> } | null => {
+      const role = msg.role === 'assistant' ? 'assistant' : 'user';
+      const images = (msg.attachments ?? []).filter((a) => a.kind === 'image' && a.base64Data);
+      const textBody = formatMessageTextWithAttachments(msg);
+      if (!textBody.trim() && images.length === 0) return null;
 
-    if (images.length > 0 && role === 'user') {
-      const parts: Array<Record<string, unknown>> = images.map((img) => {
-        const parsed = parseDataUrl(img.base64Data!);
-        return {
-          type: 'image',
-          source: {
-            type: 'base64',
-            media_type: parsed.mimeType,
-            data: parsed.data,
-          },
-        };
-      });
-      parts.push({ type: 'text', text: textBody || 'Analyze the attached image(s).' });
-      return { role, content: parts };
-    }
+      if (images.length > 0 && role === 'user') {
+        const parts: Array<Record<string, unknown>> = images.map((img) => {
+          const parsed = parseDataUrl(img.base64Data!);
+          return {
+            type: 'image',
+            source: {
+              type: 'base64',
+              media_type: parsed.mimeType,
+              data: parsed.data,
+            },
+          };
+        });
+        parts.push({ type: 'text', text: textBody || 'Analyze the attached image(s).' });
+        return { role, content: parts };
+      }
 
-    return { role, content: textBody };
-  });
+      return { role, content: textBody };
+    })
+    .filter((m): m is { role: string; content: string | Array<Record<string, unknown>> } => m !== null);
 
   const isCustom = Boolean(params.customBaseUrl);
   const requestBody: Record<string, unknown> = {
@@ -511,57 +660,78 @@ async function streamAnthropic(params: {
   };
   if (typeof params.temperature === 'number') requestBody.temperature = params.temperature;
 
-  const res = await fetch(isCustom ? '/api/llm/custom-proxy' : '/api/llm/proxy', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(
-      isCustom
-        ? {
-            baseUrl: params.customBaseUrl,
-            endpointPath: '/messages',
-            method: 'POST',
-            headers: {
-              'x-api-key': params.apiKey,
-              'anthropic-version': '2023-06-01',
-            },
-            body: requestBody,
-          }
-        : {
-            provider: 'anthropic',
-            endpointPath: '/messages',
-            method: 'POST',
-            headers: {
-              'x-api-key': params.apiKey,
-              'anthropic-version': '2023-06-01',
-            },
-            body: requestBody,
-          }
-    ),
-    signal: params.signal,
-  });
+  const attempt = createAttemptSignal(params.signal);
+  try {
+    const res = await fetch(isCustom ? '/api/llm/custom-proxy' : '/api/llm/proxy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(
+        isCustom
+          ? {
+              baseUrl: params.customBaseUrl,
+              endpointPath: '/messages',
+              method: 'POST',
+              headers: {
+                'x-api-key': params.apiKey,
+                'anthropic-version': '2023-06-01',
+              },
+              body: requestBody,
+            }
+          : {
+              provider: 'anthropic',
+              endpointPath: '/messages',
+              method: 'POST',
+              headers: {
+                'x-api-key': params.apiKey,
+                'anthropic-version': '2023-06-01',
+              },
+              body: requestBody,
+            }
+      ),
+      signal: attempt.signal,
+    });
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => res.statusText);
-    throw new ProviderHttpError(errText, res.status);
+    if (!res.ok) {
+      const errText = await res.text().catch(() => res.statusText);
+      throw new ProviderHttpError(errText, res.status);
+    }
+
+    return await readSseTextStream(
+      res,
+      (parsed) => {
+        const err = extractStreamPayloadError(parsed);
+        if (err) {
+          throw new ProviderHttpError(err.message, err.status);
+        }
+        if (parsed.type === 'content_block_delta') {
+          const delta = parsed.delta as { text?: string } | undefined;
+          return delta?.text ?? '';
+        }
+        return '';
+      },
+      (chunk) => {
+        attempt.markActive();
+        params.onChunk(chunk);
+      },
+      attempt.markActive,
+      params.signal
+    );
+  } catch (err: unknown) {
+    if (attempt.didTimeout() && !params.signal?.aborted) {
+      throw new ProviderHttpError('Anthropic request timed out before streaming started.', 504);
+    }
+    throw err;
+  } finally {
+    attempt.cleanup();
   }
-
-  return readSseTextStream(
-    res,
-    (parsed) => {
-      if (parsed.type === 'content_block_delta') {
-        const delta = parsed.delta as { text?: string } | undefined;
-        return delta?.text ?? '';
-      }
-      return '';
-    },
-    params.onChunk
-  );
 }
 
 async function readSseTextStream(
   res: Response,
   extractText: (parsed: Record<string, unknown>) => string,
-  onChunk: (text: string) => void
+  onChunk: (text: string) => void,
+  onFrameReceived?: () => void,
+  externalSignal?: AbortSignal
 ): Promise<string> {
   if (!res.body) {
     throw new Error('Streaming response body unavailable');
@@ -572,31 +742,44 @@ async function readSseTextStream(
   let buffer = '';
   let fullText = '';
 
+  const processLine = (rawLine: string) => {
+    const parsed = parseSseJsonLine(rawLine);
+    if (!parsed) return;
+    // Run extractText outside JSON.parse try/catch so SSE error payloads propagate properly!
+    const deltaText = extractText(parsed);
+    if (deltaText) {
+      fullText += deltaText;
+      onChunk(deltaText);
+    }
+  };
+
   while (true) {
     const { done, value } = await reader.read();
-    if (done) break;
+    if (done) {
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const rawLine of buffer.split(/\r?\n/)) {
+          processLine(rawLine);
+        }
+      }
+      break;
+    }
 
+    onFrameReceived?.();
     buffer += decoder.decode(value, { stream: true });
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? '';
 
     for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line.startsWith('data:')) continue;
-      const payload = line.slice(5).trim();
-      if (!payload || payload === '[DONE]') continue;
-
-      try {
-        const parsed = JSON.parse(payload) as Record<string, unknown>;
-        const deltaText = extractText(parsed);
-        if (deltaText) {
-          fullText += deltaText;
-          onChunk(deltaText);
-        }
-      } catch {
-        // Ignore partial non-JSON SSE keepalive frames
-      }
+      processLine(rawLine);
     }
+  }
+
+  if (!fullText && !externalSignal?.aborted) {
+    throw new ProviderHttpError(
+      'No response text was received from the AI provider. Please try again.',
+      502
+    );
   }
 
   return fullText;
@@ -1169,6 +1352,7 @@ export function attachmentsHaveImages(attachments: Attachment[]): boolean {
 export async function generateWorkspaceImage(params: {
   prompt: string;
   byokGeminiKey?: string;
+  signal?: AbortSignal;
 }): Promise<{
   images: Array<{ dataUrl: string; mimeType: string }>;
   text: string;
@@ -1184,6 +1368,7 @@ export async function generateWorkspaceImage(params: {
     method: 'POST',
     headers,
     body: JSON.stringify({ prompt: params.prompt }),
+    signal: params.signal,
   });
 
   const ct = res.headers.get('content-type') || '';
@@ -1200,6 +1385,7 @@ export async function generateWorkspaceImage(params: {
           contents: [{ role: 'user', parts: [{ text: params.prompt }] }],
           generationConfig: { responseModalities: ['IMAGE', 'TEXT'] },
         }),
+        signal: params.signal,
       }
     );
     if (!directRes.ok) {
@@ -1257,6 +1443,7 @@ export async function generateWorkspaceVideo(params: {
   duration?: '4s' | '6s' | '8s';
   aspectRatio?: '16:9' | '9:16' | '1:1';
   byokGeminiKey?: string;
+  signal?: AbortSignal;
 }): Promise<{
   videoDataUrl: string;
   mimeType: string;
@@ -1276,6 +1463,7 @@ export async function generateWorkspaceVideo(params: {
       duration: params.duration || '8s',
       aspectRatio: params.aspectRatio || '16:9',
     }),
+    signal: params.signal,
   });
 
   const ct = res.headers.get('content-type') || '';

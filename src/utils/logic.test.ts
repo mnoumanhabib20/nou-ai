@@ -23,6 +23,12 @@ import {
   stripQuizJsonBlock,
 } from './quizParser.ts';
 import { getMaterialSubfolder } from './exportOrganizer.ts';
+import { detectAutoToolMode, shouldEnableWebSearch } from './toolRouter.ts';
+import {
+  extractStreamPayloadError,
+  parseSseJsonLine,
+  sanitizeGeminiTurns,
+} from './streamHelpers.ts';
 import type { ChatMessage } from '../types/index.ts';
 
 test('estimateTokens estimates ~4 chars per token', () => {
@@ -226,4 +232,80 @@ test('exportOrganizer groups all code languages into Code folder and separates P
   assert.equal(getMaterialSubfolder('tsx'), 'Code');
   assert.equal(getMaterialSubfolder('py'), 'Code');
   assert.equal(getMaterialSubfolder('json'), 'Code');
+});
+
+test('detectAutoToolMode auto-routes prompts from Standard Chat and respects manual tool selection', () => {
+  assert.equal(detectAutoToolMode('Create an Excel sheet of monthly budget expenses', 'general'), 'spreadsheet');
+  assert.equal(detectAutoToolMode('Generate a CSV table of top 10 startups', 'general'), 'spreadsheet');
+  assert.equal(detectAutoToolMode('Write a formal project report on solar energy', 'general'), 'write-document');
+  assert.equal(detectAutoToolMode('Draft a resume for a senior React engineer', 'general'), 'write-document');
+  assert.equal(detectAutoToolMode('Build an interactive calculator app in HTML', 'general'), 'create-app');
+  assert.equal(detectAutoToolMode('Create a personal portfolio website landing page', 'general'), 'create-website');
+  assert.equal(detectAutoToolMode('Take a 10 MCQ quiz on thermodynamics', 'general'), 'take-quiz');
+  assert.equal(detectAutoToolMode('Give me short questions on chemical bonding', 'general'), 'take-quiz');
+  assert.equal(detectAutoToolMode('Explain Newton second law simply', 'general'), 'general');
+  // Do not misclassify software unit test questions as interactive quiz mode
+  assert.equal(detectAutoToolMode('How do I write unit tests in vitest?', 'general'), 'general');
+  // Respect manually selected tool
+  assert.equal(detectAutoToolMode('Create an Excel sheet', 'create-app'), 'create-app');
+});
+
+test('shouldEnableWebSearch skips search on standard study/app prompts and enables it on live/reference queries', () => {
+  assert.equal(shouldEnableWebSearch('Explain photosynthesis in Roman Urdu', 'low', 'general'), false);
+  assert.equal(shouldEnableWebSearch('Build a tip calculator app', 'medium', 'create-app'), false);
+  assert.equal(shouldEnableWebSearch('Take a 10 MCQ quiz on arrays', 'low', 'take-quiz'), false);
+  assert.equal(shouldEnableWebSearch('What is the latest 2026 Nobel prize news and sources?', 'low', 'general'), true);
+  assert.equal(shouldEnableWebSearch('Deep research on quantum error correction', 'astra', 'general'), true);
+});
+
+test('detectArtifactsFromContent emits document artifact when forceDocument is true', () => {
+  const docText = '# Executive Launch Brief\n\nThis brief outlines our Q4 rollout timeline, milestones, and target customer segments across North America.';
+  const artifacts = detectArtifactsFromContent(docText, { forceDocument: true });
+  assert.equal(artifacts.length, 1);
+  assert.equal(artifacts[0].kind, 'document');
+  assert.equal(artifacts[0].title, 'Executive Launch Brief');
+});
+
+test('sanitizeGeminiTurns strips empty turns and merges consecutive same-role turns', () => {
+  const sanitized = sanitizeGeminiTurns([
+    { role: 'user', parts: [{ text: 'First question' }] },
+    { role: 'model', parts: [{ text: '   ' }] },
+    { role: 'user', parts: [{ text: 'Follow-up question' }] },
+    { role: 'model', parts: [] },
+    { role: 'model', parts: [{ text: 'Valid reply' }] },
+  ]);
+
+  assert.equal(sanitized.length, 2);
+  assert.equal(sanitized[0].role, 'user');
+  assert.equal(sanitized[0].parts.length, 2);
+  assert.equal(sanitized[1].role, 'model');
+  assert.equal(sanitized[1].parts[0].text, 'Valid reply');
+});
+
+test('parseSseJsonLine & extractStreamPayloadError parse SSE payloads and preserve error codes', () => {
+  assert.equal(parseSseJsonLine(': connected'), null);
+  assert.equal(parseSseJsonLine('data: [DONE]'), null);
+  assert.equal(parseSseJsonLine('data: {bad json'), null);
+
+  const parsedErr = parseSseJsonLine(
+    'data: {"error":"Upstream connection timed out","status":504}'
+  );
+  assert.ok(parsedErr);
+  assert.deepEqual(extractStreamPayloadError(parsedErr), {
+    message: 'Upstream connection timed out',
+    status: 504,
+  });
+
+  const parsedObjErr = parseSseJsonLine(
+    'data: {"error":{"code":429,"message":"Rate limit exceeded"}}'
+  );
+  assert.ok(parsedObjErr);
+  assert.deepEqual(extractStreamPayloadError(parsedObjErr), {
+    message: 'Rate limit exceeded',
+    status: 429,
+  });
+
+  const parsedOk = parseSseJsonLine('data: {"text":"Hello"}');
+  assert.ok(parsedOk);
+  assert.equal(extractStreamPayloadError(parsedOk), null);
 });

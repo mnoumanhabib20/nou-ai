@@ -357,17 +357,17 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="api-key-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-2.5 sm:p-4 backdrop-blur-[2px]"
     >
-      <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#161619] shadow-2xl">
+      <div className="flex max-h-[92dvh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#161619] shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between gap-4 border-b border-zinc-200 dark:border-zinc-800 px-6 py-4">
-          <div className="flex items-center gap-2.5">
-            <KeyRound className="h-5 w-5 text-blue-600 dark:text-blue-400" />
-            <div>
+        <div className="flex items-center justify-between gap-3 border-b border-zinc-200 dark:border-zinc-800 px-4 py-3 sm:px-6 sm:py-4">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <KeyRound className="h-5 w-5 text-blue-600 dark:text-blue-400 shrink-0" />
+            <div className="min-w-0">
               <h2
                 id="api-key-modal-title"
-                className="text-base font-semibold text-zinc-900 dark:text-zinc-100"
+                className="text-sm sm:text-base font-semibold text-zinc-900 dark:text-zinc-100"
               >
                 API Keys, Provider Links & Token Budgets
               </h2>
@@ -381,13 +381,13 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close API Key Manager"
-            className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
+            className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 shrink-0"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-6 space-y-6">
+        <div className="flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-6 space-y-5 sm:space-y-6">
           {/* Account Isolation & Keyring Sync Banner */}
           <section
             className={`rounded-xl border p-4 flex flex-wrap items-center justify-between gap-3 ${
@@ -440,7 +440,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           </section>
 
           {/* Connect Any Provider via Link + API Key */}
-          <section className="rounded-2xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/40 dark:bg-blue-950/15 p-5 space-y-4">
+          <section className="rounded-2xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/40 dark:bg-blue-950/15 p-3.5 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
                 <div className="flex items-center gap-2">
@@ -502,11 +502,11 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   />
                 </div>
                 {resolvedLink.valid ? (
-                  <p className="text-[11px] text-emerald-700 dark:text-emerald-400 flex flex-wrap items-center gap-1.5">
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                    <span>
+                  <p className="text-[11px] text-emerald-700 dark:text-emerald-400 flex items-start gap-1.5 min-w-0">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                    <span className="min-w-0 break-words">
                       Detected <strong>{resolvedLink.name}</strong> ({resolvedLink.protocol}) →{' '}
-                      <code className="font-mono">{resolvedLink.resolvedBaseUrl}</code>
+                      <code className="font-mono break-all">{resolvedLink.resolvedBaseUrl}</code>
                     </span>
                   </p>
                 ) : (

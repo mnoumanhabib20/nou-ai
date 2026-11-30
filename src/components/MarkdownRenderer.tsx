@@ -53,8 +53,8 @@ function CodeBlock({ language, rawCode, children, onOpenArtifact }: CodeBlockPro
   };
 
   return (
-    <div className="my-4 overflow-hidden rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#141417]">
-      <div className="flex items-center justify-between gap-3 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-100/80 dark:bg-zinc-900/80 px-3.5 py-2">
+    <div className="my-4 max-w-full overflow-hidden rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#141417]">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-100/80 dark:bg-zinc-900/80 px-3 py-2">
         <div className="flex items-center gap-2">
           <span className="font-mono text-xs font-medium text-zinc-700 dark:text-zinc-300">
             {language || 'text'}
@@ -119,7 +119,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
   onOpenArtifactByCode,
 }) => {
   return (
-    <div className="prose-nou max-w-none text-[15px] leading-7 text-zinc-800 dark:text-zinc-200">
+    <div className="prose-nou min-w-0 max-w-full overflow-x-hidden break-words text-[14.5px] sm:text-[15px] leading-7 text-zinc-800 dark:text-zinc-200">
       <ReactMarkdown
         remarkPlugins={[remarkGfm, remarkMath]}
         rehypePlugins={[rehypeHighlight, rehypeKatex]}
@@ -169,8 +169,8 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
             );
           },
           table: ({ children }) => (
-            <div className="my-4 overflow-x-auto rounded-xl border border-zinc-200 dark:border-zinc-800">
-              <table className="w-full border-collapse text-left text-sm tabular-nums">
+            <div className="my-4 max-w-full overflow-x-auto rounded-xl border border-zinc-200 dark:border-zinc-800">
+              <table className="w-full border-collapse text-left text-xs sm:text-sm tabular-nums">
                 {children}
               </table>
             </div>

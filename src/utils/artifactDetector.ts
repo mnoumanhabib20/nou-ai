@@ -138,8 +138,12 @@ function inferTitleFromCode(code: string, language: string, index: number): stri
  * Inspects an assistant Markdown message and returns all substantial artifacts
  * suitable for the right-hand Split-Screen Artifact & Preview Panel.
  */
-export function detectArtifactsFromContent(content: string): ArtifactCandidate[] {
-  if (!content || content.trim().length < 40) return [];
+export function detectArtifactsFromContent(
+  content: string,
+  options?: { forceDocument?: boolean }
+): ArtifactCandidate[] {
+  const minLength = options?.forceDocument ? 60 : 40;
+  if (!content || content.trim().length < minLength) return [];
 
   const candidates: ArtifactCandidate[] = [];
   const codeBlockRegex = /```([a-zA-Z0-9_-]*)\s*\n([\s\S]*?)```/g;
@@ -218,10 +222,13 @@ export function detectArtifactsFromContent(content: string): ArtifactCandidate[]
     });
   });
 
-  // Detect structured long-form document responses when no code/table artifact exists
+  // Detect structured long-form document responses when no code/table artifact exists (or forced by Write Document tool)
   if (candidates.length === 0) {
     const headingMatches = content.match(/^#{1,3}\s+.+$/gm) ?? [];
-    if (headingMatches.length >= 2 && content.length >= 450) {
+    if (
+      (options?.forceDocument && content.trim().length >= 80) ||
+      (headingMatches.length >= 2 && content.length >= 450)
+    ) {
       const docTitle = (headingMatches[0] ?? '').replace(/^#{1,3}\s+/, '').trim();
       candidates.push({
         key: 'doc-0',

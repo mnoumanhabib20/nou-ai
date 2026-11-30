@@ -200,13 +200,13 @@ export const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
       aria-label="Artifact and File Preview Panel"
       className={
         isFullscreen
-          ? 'fixed inset-0 z-50 flex h-screen w-screen flex-col bg-white dark:bg-[#161619]'
+          ? 'fixed inset-0 z-50 flex h-[100dvh] w-screen flex-col bg-white dark:bg-[#161619]'
           : 'flex h-full w-full flex-col border-l border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#161619]'
       }
       data-testid="artifact-panel"
     >
       {/* Header */}
-      <div className="flex items-center justify-between gap-3 border-b border-zinc-200 dark:border-zinc-800 px-4 py-3">
+      <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-3 border-b border-zinc-200 dark:border-zinc-800 px-3 py-2.5 sm:px-4 sm:py-3">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <h2 className="truncate text-sm font-semibold text-zinc-900 dark:text-zinc-100">
@@ -362,7 +362,7 @@ export const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
       </div>
 
       {/* Action Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/50 px-4 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/50 px-3 py-2 sm:px-4">
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
@@ -591,8 +591,8 @@ export const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
                 </div>
               </div>
             ) : (
-              <div className="p-6 max-w-2xl mx-auto">
-                <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-900/40 p-6 font-editorial">
+              <div className="p-3 sm:p-6 max-w-2xl mx-auto">
+                <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-900/40 p-3.5 sm:p-6 font-editorial">
                   <MarkdownRenderer content={versionData.content} />
                 </div>
               </div>

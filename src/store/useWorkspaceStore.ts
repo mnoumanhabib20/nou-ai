@@ -130,7 +130,7 @@ const DEFAULT_GENERATION_PARAMS: GenerationParams = {
 function createEmptyChat(
   presetId = 'general',
   toolMode: ToolModeId = 'general',
-  thinkingLevel: ThinkingLevelOption = 'medium'
+  thinkingLevel: ThinkingLevelOption = 'low'
 ): ChatSession {
   const now = Date.now();
   return {
@@ -258,9 +258,15 @@ interface WorkspaceState {
   updateMessageContent: (
     chatId: string,
     messageId: string,
-    updater: (prev: ChatMessage) => ChatMessage
+    updater: (prev: ChatMessage) => ChatMessage,
+    options?: { skipPersist?: boolean }
   ) => void;
-  syncArtifactsFromMessage: (chatId: string, messageId: string, content: string) => void;
+  syncArtifactsFromMessage: (
+    chatId: string,
+    messageId: string,
+    content: string,
+    options?: { forceDocument?: boolean }
+  ) => void;
   markArtifactSyncedToDrive: (
     artifactId: string,
     versionNumber: number,
@@ -323,7 +329,7 @@ const initialChats = (initialChatsRaw.length > 0 ? initialChatsRaw : [createEmpt
   (c) => ({
     ...c,
     toolMode: c.toolMode || 'general',
-    thinkingLevel: c.thinkingLevel || 'medium',
+    thinkingLevel: c.thinkingLevel || 'low',
     generationParams: c.generationParams ?? { ...DEFAULT_GENERATION_PARAMS },
   })
 );
@@ -773,7 +779,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({ chats });
   },
 
-  updateMessageContent: (chatId, messageId, updater) => {
+  updateMessageContent: (chatId, messageId, updater, options) => {
     const chats = get().chats.map((c) => {
       if (c.id !== chatId) return c;
       return {
@@ -782,12 +788,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         messages: c.messages.map((m) => (m.id === messageId ? updater(m) : m)),
       };
     });
-    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    if (!options?.skipPersist) {
+      safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    }
     set({ chats });
   },
 
-  syncArtifactsFromMessage: (chatId, messageId, content) => {
-    const candidates = detectArtifactsFromContent(content);
+  syncArtifactsFromMessage: (chatId, messageId, content, options) => {
+    const candidates = detectArtifactsFromContent(content, options);
     if (candidates.length === 0) return;
 
     const existingArtifacts = { ...get().artifacts };

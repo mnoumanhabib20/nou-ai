@@ -87,9 +87,10 @@ import {
   parseQuizFromContent,
   stripQuizJsonBlock,
 } from '../utils/quizParser';
+import { detectAutoToolMode, shouldEnableWebSearch } from '../utils/toolRouter';
 import { ArtifactPanel } from './ArtifactPanel';
 import { MarkdownRenderer } from './MarkdownRenderer';
-import { QuizModal } from './QuizModal';
+import { QuizPanel } from './QuizPanel';
 import { Sidebar } from './Sidebar';
 
 interface ChatWorkspaceProps {
@@ -118,18 +119,6 @@ function getToolIcon(id: ToolModeId) {
     default:
       return Sparkles;
   }
-}
-
-function isImageGenerationPrompt(text: string): boolean {
-  return /^\s*(?:please\s+)?(?:generate|create|draw|make|design|render)\s+(?:an?\s+)?(?:high[\s-]?res(?:olution)?\s+|realistic\s+|detailed\s+)?(?:image|picture|photo|photograph|illustration|logo|artwork|poster|banner)\b/i.test(
-    text
-  );
-}
-
-function isVideoGenerationPrompt(text: string): boolean {
-  return /^\s*(?:please\s+)?(?:generate|create|make|render)\s+(?:a\s+)?(?:short\s+|ai\s+)?(?:video|clip|animation|reel)\b/i.test(
-    text
-  );
 }
 
 export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
@@ -221,23 +210,32 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [githubPathInput, setGithubPathInput] = useState('README.md');
   const [showGithubRow, setShowGithubRow] = useState(false);
   const [isImportingSource, setIsImportingSource] = useState(false);
-  const [activeQuizModal, setActiveQuizModal] = useState<QuizPayload | null>(null);
+  const [activeRightQuiz, setActiveRightQuiz] = useState<QuizPayload | null>(null);
+  const [rightPanelFocus, setRightPanelFocus] = useState<'artifact' | 'quiz'>('artifact');
+  const [splitRatio, setSplitRatio] = useState<number>(50);
+  const [isResizingSplit, setIsResizingSplit] = useState(false);
+  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
   const [isExportingZip, setIsExportingZip] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLDivElement | null>(null);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (activeChat.messages.length > 0) {
-      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      messagesEndRef.current?.scrollIntoView({ behavior: isStreaming ? 'auto' : 'smooth' });
     }
   }, [activeChat.messages.length, isStreaming]);
 
   useEffect(() => {
     const handleResize = () => {
-      if (window.innerWidth < 1024) {
+      const desktop = window.innerWidth >= 1024;
+      setIsDesktopViewport(desktop);
+      if (!desktop) {
         setSidebarOpen(false);
       }
     };
@@ -245,6 +243,39 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
   }, [setSidebarOpen]);
+
+  useEffect(() => {
+    if (activeArtifactId) {
+      setRightPanelFocus('artifact');
+    }
+  }, [activeArtifactId]);
+
+  useEffect(() => {
+    setActiveRightQuiz(null);
+  }, [activeChat.id]);
+
+  useEffect(() => {
+    if (!isResizingSplit) return;
+    const handlePointerMove = (e: PointerEvent) => {
+      const container = splitContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const pct = ((e.clientX - rect.left) / rect.width) * 100;
+      setSplitRatio(Math.min(70, Math.max(30, Math.round(pct))));
+    };
+    const handlePointerUp = () => {
+      setIsResizingSplit(false);
+    };
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+    };
+  }, [isResizingSplit]);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -568,6 +599,22 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
     setIsStreaming(false);
+    // Persist whatever partial assistant response was already streamed
+    const latestChat = useWorkspaceStore
+      .getState()
+      .chats.find((c) => c.id === activeChat.id);
+    const lastAssistant = latestChat
+      ? [...latestChat.messages].reverse().find((m) => m.role === 'assistant')
+      : null;
+    if (lastAssistant) {
+      updateMessageContent(activeChat.id, lastAssistant.id, (prev) => ({
+        ...prev,
+        content: prev.content.trim()
+          ? prev.content
+          : '*Generation stopped before output arrived.*',
+        isError: prev.content.trim() ? prev.isError : true,
+      }));
+    }
   };
 
   const resolveByokGeminiKey = (): string | undefined => {
@@ -586,23 +633,24 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     const effectivePreset =
       SYSTEM_PROMPT_PRESETS.find((p) => p.id === (overridePresetId ?? activeChat.presetId)) ??
       activePreset;
-    const effectiveToolId = overrideToolMode ?? activeChat.toolMode ?? 'general';
-    const effectiveTool =
-      TOOL_MODES.find((t) => t.id === effectiveToolId) ?? activeToolMode;
-
     const lastUserMessage = [...historyForModel]
       .reverse()
       .find((m) => m.role === 'user');
     const lastUserText = lastUserMessage?.content ?? '';
 
+    const effectiveToolId =
+      overrideToolMode ??
+      detectAutoToolMode(lastUserText, activeChat.toolMode ?? 'general');
+    const effectiveTool =
+      TOOL_MODES.find((t) => t.id === effectiveToolId) ?? activeToolMode;
+
     const assistantId = `msg-${Date.now() + 1}-a`;
     const startedAt = performance.now();
 
     // Direct Image Generation Tool / Prompt
-    if (
-      effectiveToolId === 'create-image' ||
-      (effectiveToolId === 'general' && isImageGenerationPrompt(lastUserText))
-    ) {
+    if (effectiveToolId === 'create-image') {
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
       appendMessage(activeChat.id, {
         id: assistantId,
         role: 'assistant',
@@ -615,6 +663,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         const res = await generateWorkspaceImage({
           prompt: lastUserText,
           byokGeminiKey: resolveByokGeminiKey(),
+          signal: controller.signal,
         });
         const latencyMs = Math.round(performance.now() - startedAt);
         const mediaItems = res.images.map((img, idx) => ({
@@ -635,23 +684,30 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           latencyMs,
         }));
       } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : 'Image generation failed.';
-        updateMessageContent(activeChat.id, assistantId, (prev) => ({
-          ...prev,
-          content: `Image generation failed: ${message}`,
-          isError: true,
-        }));
+        if ((err as { name?: string })?.name === 'AbortError') {
+          updateMessageContent(activeChat.id, assistantId, (prev) => ({
+            ...prev,
+            content: prev.content || '*Image generation stopped.*',
+          }));
+        } else {
+          const message = err instanceof Error ? err.message : 'Image generation failed.';
+          updateMessageContent(activeChat.id, assistantId, (prev) => ({
+            ...prev,
+            content: `Image generation failed: ${message}`,
+            isError: true,
+          }));
+        }
       } finally {
+        abortControllerRef.current = null;
         setIsStreaming(false);
       }
       return;
     }
 
     // Direct Video Generation Tool / Prompt
-    if (
-      effectiveToolId === 'create-video' ||
-      (effectiveToolId === 'general' && isVideoGenerationPrompt(lastUserText))
-    ) {
+    if (effectiveToolId === 'create-video') {
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
       appendMessage(activeChat.id, {
         id: assistantId,
         role: 'assistant',
@@ -664,6 +720,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         const res = await generateWorkspaceVideo({
           prompt: lastUserText,
           byokGeminiKey: resolveByokGeminiKey(),
+          signal: controller.signal,
         });
         const latencyMs = Math.round(performance.now() - startedAt);
         updateMessageContent(activeChat.id, assistantId, (prev) => ({
@@ -684,13 +741,21 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           latencyMs,
         }));
       } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : 'Video generation failed.';
-        updateMessageContent(activeChat.id, assistantId, (prev) => ({
-          ...prev,
-          content: `Video generation failed: ${message}`,
-          isError: true,
-        }));
+        if ((err as { name?: string })?.name === 'AbortError') {
+          updateMessageContent(activeChat.id, assistantId, (prev) => ({
+            ...prev,
+            content: prev.content || '*Video generation stopped.*',
+          }));
+        } else {
+          const message = err instanceof Error ? err.message : 'Video generation failed.';
+          updateMessageContent(activeChat.id, assistantId, (prev) => ({
+            ...prev,
+            content: `Video generation failed: ${message}`,
+            isError: true,
+          }));
+        }
       } finally {
+        abortControllerRef.current = null;
         setIsStreaming(false);
       }
       return;
@@ -733,7 +798,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     }
 
     const effectiveThinkingLevel: ThinkingLevelOption =
-      activeChat.thinkingLevel || 'medium';
+      activeChat.thinkingLevel || 'low';
+    const enableWebSearch =
+      !explicitQuizMode &&
+      shouldEnableWebSearch(lastUserText, effectiveThinkingLevel, effectiveToolId);
 
     const placeholderAssistant: ChatMessage = {
       id: assistantId,
@@ -766,29 +834,44 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         temperature: activeChat.generationParams?.temperature,
         maxOutputTokens: activeChat.generationParams?.maxOutputTokens,
         thinkingLevel: effectiveThinkingLevel,
-        enableSearch: !explicitQuizMode,
+        enableSearch: enableWebSearch,
         signal: controller.signal,
         onGroundingSources: (sources) => {
           latestGrounding = sources;
-          updateMessageContent(activeChat.id, assistantId, (prev) => ({
-            ...prev,
-            groundingSources: sources,
-          }));
+          updateMessageContent(
+            activeChat.id,
+            assistantId,
+            (prev) => ({
+              ...prev,
+              groundingSources: sources,
+            }),
+            { skipPersist: true }
+          );
         },
         onFailover: (notice) => {
-          updateMessageContent(activeChat.id, assistantId, (prev) => ({
-            ...prev,
-            failoverNotice: notice,
-          }));
+          updateMessageContent(
+            activeChat.id,
+            assistantId,
+            (prev) => ({
+              ...prev,
+              failoverNotice: notice,
+            }),
+            { skipPersist: true }
+          );
         },
         onToken: (chunk, activeProvider, activeModel) => {
           accumulated += chunk;
-          updateMessageContent(activeChat.id, assistantId, (prev) => ({
-            ...prev,
-            content: accumulated,
-            providerUsed: activeProvider,
-            modelUsed: activeModel,
-          }));
+          updateMessageContent(
+            activeChat.id,
+            assistantId,
+            (prev) => ({
+              ...prev,
+              content: accumulated,
+              providerUsed: activeProvider,
+              modelUsed: activeModel,
+            }),
+            { skipPersist: true }
+          );
           const fenceCount = (accumulated.match(/```/g) ?? []).length;
           if (
             fenceCount >= 2 &&
@@ -797,13 +880,28 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             !explicitQuizMode &&
             !accumulated.includes('"interactive_quiz"')
           ) {
-            syncArtifactsFromMessage(activeChat.id, assistantId, accumulated);
+            syncArtifactsFromMessage(activeChat.id, assistantId, accumulated, {
+              forceDocument: effectiveToolId === 'write-document',
+            });
           }
         },
       });
 
       const latencyMs = Math.round(performance.now() - startedAt);
-      const finalText = result.fullText || accumulated;
+      const finalText = (result.fullText || accumulated).trim();
+      if (!finalText) {
+        updateMessageContent(activeChat.id, assistantId, (prev) => ({
+          ...prev,
+          content:
+            'The model finished without returning text output. Try again or switch model/provider.',
+          isError: true,
+          providerUsed: result.providerUsed,
+          modelUsed: result.modelUsed,
+          latencyMs,
+        }));
+        return;
+      }
+
       const inputTokens = historyForModel.reduce(
         (sum, m) => sum + estimateTokens(m.content),
         0
@@ -836,12 +934,15 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       }));
 
       if (parsedQuiz) {
-        setActiveQuizModal(parsedQuiz);
+        setActiveRightQuiz(parsedQuiz);
+        setRightPanelFocus('quiz');
       }
 
       const artifactScanSource = parsedQuiz ? stripQuizJsonBlock(finalText) : finalText;
       if (artifactScanSource) {
-        syncArtifactsFromMessage(activeChat.id, assistantId, artifactScanSource);
+        syncArtifactsFromMessage(activeChat.id, assistantId, artifactScanSource, {
+          forceDocument: effectiveToolId === 'write-document',
+        });
       }
 
       // Auto-backup chat history to Google Drive if signed in
@@ -867,8 +968,15 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       }
     } catch (err: unknown) {
       if ((err as { name?: string })?.name === 'AbortError') {
+        updateMessageContent(activeChat.id, assistantId, (prev) => ({
+          ...prev,
+          content: accumulated || prev.content || '*Generation stopped before output arrived.*',
+          isError: accumulated || prev.content ? prev.isError : true,
+        }));
         if (accumulated) {
-          syncArtifactsFromMessage(activeChat.id, assistantId, accumulated);
+          syncArtifactsFromMessage(activeChat.id, assistantId, accumulated, {
+            forceDocument: effectiveToolId === 'write-document',
+          });
         }
       } else {
         const message = err instanceof Error ? err.message : 'Generation failed.';
@@ -902,6 +1010,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       return;
     }
 
+    const currentTool = activeChat.toolMode || 'general';
+    const resolvedToolMode =
+      overrideToolMode ?? detectAutoToolMode(text, currentTool);
+    if (!overrideToolMode && currentTool === 'general' && resolvedToolMode !== 'general') {
+      updateChatToolMode(activeChat.id, resolvedToolMode);
+    }
+
     const userMessage: ChatMessage = {
       id: `msg-${Date.now()}-u`,
       role: 'user',
@@ -920,7 +1035,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     setActivePopover(null);
     setUploadError(null);
 
-    await runStreamForHistory(historyForModel, overridePresetId, overrideToolMode);
+    await runStreamForHistory(historyForModel, overridePresetId, resolvedToolMode);
   };
 
   const handleRegenerateAssistant = async (assistantMessageId: string) => {
@@ -985,10 +1100,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   };
 
   const ActiveToolIcon = getToolIcon(activeToolMode.id);
+  const lastMessage = activeChat.messages[activeChat.messages.length - 1];
+  const activeStreamingMessageId =
+    isStreaming && lastMessage?.role === 'assistant' ? lastMessage.id : null;
 
   return (
     <div
-      className="flex h-screen w-full overflow-hidden bg-zinc-50 dark:bg-[#111113] text-zinc-900 dark:text-zinc-100"
+      className="flex h-[100dvh] w-full overflow-hidden bg-zinc-50 dark:bg-[#111113] text-zinc-900 dark:text-zinc-100"
       onDragOver={(e) => {
         e.preventDefault();
         setIsDragging(true);
@@ -1020,12 +1138,25 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       )}
 
       {/* Center + Right Split Workspace */}
-      <div className="flex min-w-0 flex-1 overflow-hidden">
+      <div
+        ref={splitContainerRef}
+        className={`flex min-w-0 flex-1 overflow-hidden ${isResizingSplit ? 'select-none' : ''}`}
+      >
         {/* Center Chat Stream Column */}
-        <div className="flex min-w-0 flex-1 flex-col">
+        <div
+          style={
+            isDesktopViewport &&
+            ((rightPanelFocus === 'quiz' && activeRightQuiz) ||
+              Boolean(activeArtifact) ||
+              Boolean(activeRightQuiz))
+              ? { width: `${splitRatio}%` }
+              : undefined
+          }
+          className="flex min-w-0 flex-1 flex-col lg:flex-none lg:w-full"
+        >
           {/* Top Workspace Header */}
-          <header className="flex items-center justify-between gap-3 border-b border-zinc-200 dark:border-zinc-800 bg-white/80 dark:bg-[#141417]/80 backdrop-blur-sm px-4 py-2.5">
-            <div className="flex min-w-0 items-center gap-2.5">
+          <header className="flex items-center justify-between gap-1.5 sm:gap-2 border-b border-zinc-200 dark:border-zinc-800 bg-white/80 dark:bg-[#141417]/80 backdrop-blur-sm px-2.5 py-2 sm:px-4 sm:py-2.5">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2 overflow-hidden">
               {!sidebarOpen && (
                 <button
                   type="button"
@@ -1037,7 +1168,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 </button>
               )}
 
-              <h1 className="truncate text-sm font-semibold text-zinc-900 dark:text-zinc-100 min-w-0 max-w-[150px] sm:max-w-[260px]">
+              <h1 className="truncate text-xs sm:text-sm font-semibold text-zinc-900 dark:text-zinc-100 min-w-0 flex-1 max-w-[260px]">
                 {activeChat.title}
               </h1>
 
@@ -1049,7 +1180,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 id="preset-select"
                 value={activeChat.presetId}
                 onChange={(e) => updateChatPreset(activeChat.id, e.target.value)}
-                className="hidden sm:block rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-700 dark:text-zinc-200"
+                className="hidden sm:block min-w-0 max-w-[145px] shrink rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2 py-1 text-xs font-medium text-zinc-700 dark:text-zinc-200"
               >
                 {SYSTEM_PROMPT_PRESETS.map((preset) => (
                   <option key={preset.id} value={preset.id}>
@@ -1059,40 +1190,48 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               </select>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  setIsCommandPaletteOpen(true);
-                  setCommandQuery('');
-                }}
-                aria-label="Open quick command palette"
-                title="Quick Command Palette (Ctrl/Cmd + K)"
-                className="hidden md:inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1 text-xs text-zinc-500 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 whitespace-nowrap shrink-0"
-              >
-                <Command className="h-3 w-3" />
-                <span>K</span>
-              </button>
+            <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+              {!(activeArtifact || activeRightQuiz) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsCommandPaletteOpen(true);
+                    setCommandQuery('');
+                  }}
+                  aria-label="Open quick command palette"
+                  title="Quick Command Palette (Ctrl/Cmd + K)"
+                  className="hidden xl:inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1 text-xs text-zinc-500 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 whitespace-nowrap shrink-0"
+                >
+                  <Command className="h-3 w-3" />
+                  <span>K</span>
+                </button>
+              )}
 
               {/* Tokens Used & Tokens Remaining */}
               <button
                 type="button"
                 onClick={() => setApiKeyModalOpen(true)}
                 title={`${tokenBudgetSummary.providerLabel} · Click to manage API keys and token allowances`}
-                className="inline-flex items-center gap-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 py-1 text-xs text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 tabular-nums whitespace-nowrap shrink-0 transition-colors"
+                className="inline-flex items-center gap-1.5 sm:gap-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2 sm:px-2.5 py-1 text-[11px] sm:text-xs text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 tabular-nums whitespace-nowrap shrink-0 transition-colors"
               >
                 {hasAnyConfiguredKey ? (
                   <>
-                    <span>
+                    <span className="hidden sm:inline">
                       Used:{' '}
                       <strong className="font-semibold text-zinc-900 dark:text-zinc-100">
                         {formatCompactTokens(tokenBudgetSummary.usedTokens)}
                       </strong>
                     </span>
-                    <span className="text-zinc-400" aria-hidden="true">
+                    <span className="hidden sm:inline text-zinc-400" aria-hidden="true">
                       ·
                     </span>
-                    <span>
+                    <span className="sm:hidden">
+                      <strong className="font-semibold text-emerald-700 dark:text-emerald-400">
+                        {formatCompactTokens(tokenBudgetSummary.remainingTokens)}
+                      </strong>{' '}
+                      left
+                    </span>
+                    <span className="hidden sm:inline">
                       Remaining:{' '}
                       <strong className="font-semibold text-emerald-700 dark:text-emerald-400">
                         {formatCompactTokens(tokenBudgetSummary.remainingTokens)}
@@ -1100,9 +1239,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     </span>
                   </>
                 ) : (
-                  <span className="inline-flex items-center gap-1.5 font-medium text-amber-700 dark:text-amber-400">
+                  <span className="inline-flex items-center gap-1 font-medium text-amber-700 dark:text-amber-400">
                     <KeyRound className="h-3.5 w-3.5" />
-                    <span>Connect API Key</span>
+                    <span className="hidden sm:inline">Connect API Key</span>
+                    <span className="sm:hidden">Add Key</span>
                   </span>
                 )}
               </button>
@@ -1124,35 +1264,41 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   onClick={() => void handleExportZipBundle()}
                   aria-label="Export full chat PDF and organized artifacts as ZIP"
                   title="Download Full Chat PDF + Organized Subfolders (.zip)"
-                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 sm:px-2.5 py-1 text-[11px] sm:text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   {isExportingZip ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
                     <Archive className="h-3.5 w-3.5" />
                   )}
-                  <span>{isExportingZip ? 'Exporting...' : 'ZIP'}</span>
+                  <span className="hidden sm:inline">
+                    {isExportingZip ? 'Exporting...' : 'ZIP'}
+                  </span>
+                  <span className="sm:hidden">ZIP</span>
                 </button>
               )}
 
               {chatArtifacts.length > 0 && !activeArtifact && (
                 <button
                   type="button"
-                  onClick={() =>
-                    setActiveArtifactId(chatArtifacts[chatArtifacts.length - 1].id)
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-700 whitespace-nowrap shrink-0"
+                  onClick={() => {
+                    setActiveArtifactId(chatArtifacts[chatArtifacts.length - 1].id);
+                    setRightPanelFocus('artifact');
+                  }}
+                  aria-label={`Open artifact preview (${chatArtifacts.length})`}
+                  className="inline-flex items-center gap-1 sm:gap-1.5 rounded-lg bg-blue-600 px-2 sm:px-2.5 py-1 text-[11px] sm:text-xs font-medium text-white hover:bg-blue-700 whitespace-nowrap shrink-0"
                 >
                   <PanelRightOpen className="h-3.5 w-3.5" />
-                  <span>Artifacts ({chatArtifacts.length})</span>
+                  <span className="hidden sm:inline">Preview</span>
+                  <span>({chatArtifacts.length})</span>
                 </button>
               )}
             </div>
           </header>
 
           {/* Messages Viewport */}
-          <main className="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
-            <div className="mx-auto max-w-3xl space-y-6">
+          <main className="flex-1 overflow-y-auto overflow-x-hidden px-3 py-4 sm:px-6 sm:py-6">
+            <div className="mx-auto max-w-3xl space-y-5 sm:space-y-6 min-w-0">
               {activeChat.messages.length === 0 ? (
                 <div className="py-4 sm:py-16 space-y-6 sm:space-y-8">
                   <div className="space-y-2.5">
@@ -1208,10 +1354,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   return (
                     <article
                       key={msg.id}
-                      className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
+                      className={`flex flex-col min-w-0 max-w-full ${isUser ? 'items-end' : 'items-start'}`}
                     >
                       {isUser ? (
-                        <div className="max-w-[85%] rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-800/80 px-4 py-3 text-[15px] leading-relaxed text-zinc-900 dark:text-zinc-100 space-y-2.5">
+                        <div className="max-w-[92%] sm:max-w-[85%] rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-800/80 px-3.5 py-2.5 sm:px-4 sm:py-3 text-[14px] sm:text-[15px] leading-relaxed text-zinc-900 dark:text-zinc-100 space-y-2.5 break-words overflow-hidden">
                           {msg.attachments && msg.attachments.length > 0 && (
                             <div className="flex flex-wrap gap-2">
                               {msg.attachments.map((att) => (
@@ -1251,10 +1397,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                               ))}
                             </div>
                           )}
-                          <p className="whitespace-pre-wrap">{msg.content}</p>
+                          <p className="whitespace-pre-wrap break-words">{msg.content}</p>
                         </div>
                       ) : (
-                        <div className="w-full space-y-2.5">
+                        <div className="w-full min-w-0 max-w-full space-y-2.5">
                           {/* Model indicator, Telemetry & Failover badge */}
                           <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
                             <span className="font-semibold text-zinc-900 dark:text-zinc-100">
@@ -1296,12 +1442,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                           </div>
 
                           {msg.isError ? (
-                            <div className="flex items-start gap-2 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 p-3.5 text-sm text-rose-800 dark:text-rose-200">
+                            <div className="flex items-start gap-2 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 p-3.5 text-sm text-rose-800 dark:text-rose-200 break-words">
                               <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
-                              <span>{msg.content}</span>
+                              <span className="min-w-0 break-words">{msg.content}</span>
                             </div>
                           ) : msg.content ? (
-                            <div className="font-editorial">
+                            <div className="font-editorial min-w-0 max-w-full overflow-x-hidden">
                               <MarkdownRenderer
                                 content={
                                   msg.quizData
@@ -1312,7 +1458,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                                 onOpenArtifactByCode={handleOpenArtifactByCode}
                               />
                             </div>
-                          ) : (
+                          ) : msg.id === activeStreamingMessageId ? (
                             <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400 py-2">
                               <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600 dark:text-blue-400" />
                               <span>
@@ -1322,6 +1468,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                                   ? 'Generating video clip...'
                                   : 'Streaming response...'}
                               </span>
+                            </div>
+                          ) : (
+                            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-100/70 dark:bg-zinc-900/50 px-3.5 py-2.5 text-xs text-zinc-600 dark:text-zinc-400 italic">
+                              No output was returned for this turn. Click Regenerate below to retry.
                             </div>
                           )}
 
@@ -1378,7 +1528,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                             <div className="pt-1">
                               <button
                                 type="button"
-                                onClick={() => setActiveQuizModal(msg.quizData!)}
+                                onClick={() => {
+                                  setActiveRightQuiz(msg.quizData!);
+                                  setRightPanelFocus('quiz');
+                                }}
                                 className="inline-flex items-center gap-2.5 rounded-xl border border-blue-600/40 bg-blue-50/80 dark:bg-blue-950/30 px-4 py-2.5 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-950/60 transition-colors"
                               >
                                 <ClipboardCheck className="h-4 w-4 shrink-0" />
@@ -1440,25 +1593,27 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                           )}
 
                           {/* Power Message Actions: Copy, Regenerate, Fork Chat */}
-                          {msg.content && !isStreaming && (
-                            <div className="flex items-center gap-1 pt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-                              <button
-                                type="button"
-                                onClick={() => void handleCopyMessage(msg.id, msg.content)}
-                                className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
-                              >
-                                {copiedMsgId === msg.id ? (
-                                  <>
-                                    <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-                                    <span>Copied</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Copy className="h-3 w-3" />
-                                    <span>Copy</span>
-                                  </>
-                                )}
-                              </button>
+                          {msg.id !== activeStreamingMessageId && !isStreaming && (
+                            <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                              {msg.content && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopyMessage(msg.id, msg.content)}
+                                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+                                >
+                                  {copiedMsgId === msg.id ? (
+                                    <>
+                                      <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                                      <span>Copied</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="h-3 w-3" />
+                                      <span>Copy</span>
+                                    </>
+                                  )}
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => void handleRegenerateAssistant(msg.id)}
@@ -1467,14 +1622,16 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                                 <RotateCcw className="h-3 w-3" />
                                 <span>Regenerate</span>
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => forkChatAtMessage(activeChat.id, msg.id)}
-                                className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
-                              >
-                                <GitBranch className="h-3 w-3" />
-                                <span>Fork Chat</span>
-                              </button>
+                              {msg.content && (
+                                <button
+                                  type="button"
+                                  onClick={() => forkChatAtMessage(activeChat.id, msg.id)}
+                                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+                                >
+                                  <GitBranch className="h-3 w-3" />
+                                  <span>Fork Chat</span>
+                                </button>
+                              )}
                             </div>
                           )}
                         </div>
@@ -1488,7 +1645,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           </main>
 
           {/* Bottom Composer with Gemini-style '+' Attach Menu, Tools Menu, Generation Params & Model Selector */}
-          <div className="border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50/90 dark:bg-[#111113]/90 px-4 py-3 sm:px-6">
+          <div className="border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50/90 dark:bg-[#111113]/90 px-2.5 py-2 sm:px-6 sm:py-3 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
             <div ref={composerRef} className="relative mx-auto max-w-3xl space-y-2">
               {!hasAnyConfiguredKey && (
                 <div
@@ -1592,7 +1749,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 <div
                   role="menu"
                   aria-label="Add files or connected sources"
-                  className="absolute bottom-full left-0 z-30 mb-2 w-80 sm:w-96 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#18181c] p-2 shadow-xl space-y-1"
+                  className="absolute bottom-full left-0 z-30 mb-2 w-[min(calc(100vw-1.25rem),24rem)] max-h-[60dvh] overflow-y-auto rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#18181c] p-2 shadow-xl space-y-1"
                 >
                   <div className="px-2.5 py-1 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
                     Add to prompt
@@ -1797,7 +1954,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 <div
                   role="menu"
                   aria-label="Select AI creation tool"
-                  className="absolute bottom-full left-10 z-30 mb-2 w-80 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#18181c] p-2 shadow-xl space-y-1"
+                  className="absolute bottom-full left-0 sm:left-10 z-30 mb-2 w-[min(calc(100vw-1.25rem),21rem)] max-h-[60dvh] overflow-y-auto rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#18181c] p-2 shadow-xl space-y-1"
                 >
                   <div className="px-2.5 py-1 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
                     Creation & Analysis Tools
@@ -1855,7 +2012,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 <div
                   role="dialog"
                   aria-label="Model generation parameters"
-                  className="absolute bottom-full left-0 sm:left-28 z-30 mb-2 w-80 sm:w-96 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#18181c] p-4 shadow-xl space-y-3"
+                  className="absolute bottom-full left-0 sm:left-28 z-30 mb-2 w-[min(calc(100vw-1.25rem),24rem)] max-h-[60dvh] overflow-y-auto rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#18181c] p-4 shadow-xl space-y-3"
                 >
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
@@ -1953,7 +2110,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               )}
 
               {/* Unified Gemini/Claude Composer Container */}
-              <div className="rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#161619] px-3.5 pt-2.5 pb-2 shadow-xs focus-within:border-blue-600 dark:focus-within:border-blue-500 transition-colors">
+              <div className="rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#161619] px-2.5 sm:px-3.5 pt-2 sm:pt-2.5 pb-2 shadow-xs focus-within:border-blue-600 dark:focus-within:border-blue-500 transition-colors">
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -1979,7 +2136,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
-                      void handleSendMessage();
+                      if (!isStreaming) {
+                        void handleSendMessage();
+                      }
                     }
                   }}
                   placeholder={
@@ -2000,7 +2159,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
                 {/* Bottom Input Bar Toolbar: '+' Attach Menu | Tools Selector | Params | Model Selector | Send */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-100 dark:border-zinc-800/80">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
                       onClick={() =>
@@ -2075,9 +2234,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 w-full sm:w-auto sm:flex-1 justify-end">
                     {/* Thinking Level Dropdown directly on Input Bar */}
-                    <div className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 pl-2 pr-1 h-8">
+                    <div className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 pl-2 pr-1 h-8 shrink-0">
                       <Brain className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
                       <label htmlFor="thinking-level-select" className="sr-only">
                         Model thinking level
@@ -2085,14 +2244,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       <select
                         id="thinking-level-select"
                         aria-label="Model thinking level"
-                        value={activeChat.thinkingLevel || 'medium'}
+                        value={activeChat.thinkingLevel || 'low'}
                         onChange={(e) =>
                           updateChatThinkingLevel(
                             activeChat.id,
                             e.target.value as ThinkingLevelOption
                           )
                         }
-                        className="bg-transparent pr-1 text-xs font-medium text-zinc-800 dark:text-zinc-200 focus:outline-none"
+                        className="bg-transparent pr-1 text-xs font-medium text-zinc-800 dark:text-zinc-200 focus:outline-none max-w-[92px] sm:max-w-none"
                       >
                         <option value="low">Low</option>
                         <option value="medium">Medium</option>
@@ -2109,7 +2268,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       id="model-mode-select"
                       value={activeChat.selectedMode}
                       onChange={(e) => updateChatMode(activeChat.id, e.target.value)}
-                      className="h-8 max-w-[175px] sm:max-w-[220px] rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      className="h-8 min-w-0 flex-1 sm:flex-initial sm:max-w-[210px] rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2 sm:px-2.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-2 focus:ring-blue-600"
                     >
                       {availableModelChoices.map((choice) => (
                         <option key={choice.value} value={choice.value}>
@@ -2146,15 +2305,100 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           </div>
         </div>
 
-        {/* Right Split-Screen Artifact & File Preview Drawer */}
-        {activeArtifact && (
-          <div className="fixed inset-0 z-40 lg:static lg:z-auto lg:w-[48%] xl:w-[46%] shrink-0">
-            <ArtifactPanel
-              artifact={activeArtifact}
-              chatTitle={activeChat.title}
-              onClose={() => setActiveArtifactId(null)}
-            />
-          </div>
+        {/* Draggable Split-Screen Divider + Right Preview Drawer (Artifacts & Interactive Quiz) */}
+        {(activeArtifact || activeRightQuiz) && (
+          <>
+            <div
+              role="separator"
+              tabIndex={0}
+              aria-orientation="vertical"
+              aria-label="Resize chat and preview panels"
+              aria-valuemin={30}
+              aria-valuemax={70}
+              aria-valuenow={splitRatio}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                setIsResizingSplit(true);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  setSplitRatio((r) => Math.max(30, r - 4));
+                } else if (e.key === 'ArrowRight') {
+                  e.preventDefault();
+                  setSplitRatio((r) => Math.min(70, r + 4));
+                }
+              }}
+              className={`hidden lg:flex w-1.5 cursor-col-resize items-center justify-center transition-colors shrink-0 ${
+                isResizingSplit
+                  ? 'bg-blue-600'
+                  : 'bg-zinc-200/80 dark:bg-zinc-800 hover:bg-blue-500/70'
+              }`}
+              title="Drag to resize split screen"
+            >
+              <div className="h-8 w-0.5 rounded-full bg-zinc-400/80 dark:bg-zinc-600" />
+            </div>
+
+            <div
+              style={isDesktopViewport ? { width: `${100 - splitRatio}%` } : undefined}
+              className={`fixed inset-0 z-40 h-[100dvh] lg:h-auto lg:static lg:z-auto shrink-0 flex flex-col bg-white dark:bg-[#161619] ${
+                isResizingSplit ? 'pointer-events-none' : ''
+              }`}
+            >
+              {activeArtifact && activeRightQuiz && (
+                <div className="flex items-center gap-1 border-b border-l border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 px-3 py-1.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setRightPanelFocus('artifact')}
+                    className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                      rightPanelFocus === 'artifact'
+                        ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs'
+                        : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
+                    }`}
+                  >
+                    Artifact Preview
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightPanelFocus('quiz')}
+                    className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                      rightPanelFocus === 'quiz'
+                        ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs'
+                        : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
+                    }`}
+                  >
+                    Interactive Quiz
+                  </button>
+                </div>
+              )}
+
+              <div className="min-h-0 flex-1">
+                {rightPanelFocus === 'quiz' && activeRightQuiz ? (
+                  <QuizPanel
+                    quiz={activeRightQuiz}
+                    onClose={() => {
+                      setActiveRightQuiz(null);
+                      if (activeArtifact) setRightPanelFocus('artifact');
+                    }}
+                  />
+                ) : activeArtifact ? (
+                  <ArtifactPanel
+                    artifact={activeArtifact}
+                    chatTitle={activeChat.title}
+                    onClose={() => {
+                      setActiveArtifactId(null);
+                      if (activeRightQuiz) setRightPanelFocus('quiz');
+                    }}
+                  />
+                ) : activeRightQuiz ? (
+                  <QuizPanel
+                    quiz={activeRightQuiz}
+                    onClose={() => setActiveRightQuiz(null)}
+                  />
+                ) : null}
+              </div>
+            </div>
+          </>
         )}
       </div>
 
@@ -2297,9 +2541,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           </div>
         </div>
       )}
-
-      {/* Interactive MCQ / Short-Answer Quiz Modal */}
-      <QuizModal quiz={activeQuizModal} onClose={() => setActiveQuizModal(null)} />
 
       {/* Drag-and-drop full-screen overlay */}
       {isDragging && (

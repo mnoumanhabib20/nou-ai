@@ -7,6 +7,7 @@ import net from 'net';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { sanitizeGeminiTurns } from './src/utils/streamHelpers';
 
 dotenv.config();
 
@@ -63,6 +64,9 @@ interface VerifiedCaller {
   isOwner: boolean;
 }
 
+const VERIFIED_CALLER_CACHE = new Map<string, { caller: VerifiedCaller; expiresAt: number }>();
+const CALLER_CACHE_TTL_MS = 5 * 60 * 1000;
+
 async function verifyFirebaseCaller(req: Request): Promise<VerifiedCaller | null> {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -71,6 +75,12 @@ async function verifyFirebaseCaller(req: Request): Promise<VerifiedCaller | null
   const idToken = authHeader.slice(7).trim();
   if (!idToken || !FIREBASE_WEB_API_KEY) {
     return null;
+  }
+
+  const tokenHash = crypto.createHash('sha256').update(idToken).digest('hex');
+  const cached = VERIFIED_CALLER_CACHE.get(tokenHash);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.caller;
   }
 
   try {
@@ -95,12 +105,20 @@ async function verifyFirebaseCaller(req: Request): Promise<VerifiedCaller | null
     const user = data.users?.[0];
     if (!user?.localId || !user.email) return null;
     const normalizedEmail = user.email.toLowerCase();
-    return {
+    const verified: VerifiedCaller = {
       uid: user.localId,
       email: normalizedEmail,
       emailVerified: Boolean(user.emailVerified),
       isOwner: Boolean(user.emailVerified && normalizedEmail === WORKSPACE_OWNER_EMAIL),
     };
+    if (VERIFIED_CALLER_CACHE.size > 500) {
+      VERIFIED_CALLER_CACHE.clear();
+    }
+    VERIFIED_CALLER_CACHE.set(tokenHash, {
+      caller: verified,
+      expiresAt: Date.now() + CALLER_CACHE_TTL_MS,
+    });
+    return verified;
   } catch {
     return null;
   }
@@ -371,6 +389,12 @@ async function startServer() {
       return;
     }
 
+    const sanitizedContents = sanitizeGeminiTurns(contents);
+    if (sanitizedContents.length === 0) {
+      res.status(400).json({ error: 'Conversation has no non-empty message turns to send.' });
+      return;
+    }
+
     const ai = new GoogleGenAI({
       apiKey: resolved.apiKey,
       httpOptions: {
@@ -387,63 +411,89 @@ async function startServer() {
       }
     });
 
+    req.socket?.setNoDelay?.(true);
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
+    res.write(': connected\n\n');
+    (res as unknown as { flush?: () => void }).flush?.();
 
-    const mappedThinkingLevel = (() => {
-      switch (thinkingLevel) {
-        case 'low':
-          return ThinkingLevel.LOW;
-        case 'medium':
-          return ThinkingLevel.MEDIUM;
-        case 'high':
-          return ThinkingLevel.HIGH;
-        case 'astra':
-          return 'XHIGH' as ThinkingLevel;
-        default:
-          return selectedModel === 'gemini-3.1-flash-lite'
-            ? ThinkingLevel.MINIMAL
-            : ThinkingLevel.LOW;
+    const buildConfigForModel = (modelName: string): Record<string, unknown> => {
+      const mappedThinkingLevel = (() => {
+        switch (thinkingLevel) {
+          case 'low':
+            return modelName === 'gemini-3.1-flash-lite'
+              ? ThinkingLevel.MINIMAL
+              : ThinkingLevel.LOW;
+          case 'medium':
+            return modelName === 'gemini-3.1-flash-lite'
+              ? ThinkingLevel.LOW
+              : ThinkingLevel.MEDIUM;
+          case 'high':
+            return ThinkingLevel.HIGH;
+          case 'astra':
+            return 'XHIGH' as ThinkingLevel;
+          default:
+            return modelName === 'gemini-3.1-flash-lite'
+              ? ThinkingLevel.MINIMAL
+              : ThinkingLevel.LOW;
+        }
+      })();
+
+      const isGemini4 = modelName.startsWith('gemini-4');
+      const isGemini3Or4 =
+        modelName.startsWith('gemini-3') || modelName.startsWith('gemini-4');
+      const isGemini25 = modelName.startsWith('gemini-2.5');
+
+      const cfg: Record<string, unknown> = {
+        systemInstruction: systemInstruction || undefined,
+        maxOutputTokens: typeof maxOutputTokens === 'number' ? maxOutputTokens : undefined,
+        abortSignal: controller.signal,
+      };
+
+      if (!isGemini4 && typeof temperature === 'number') {
+        cfg.temperature = temperature;
       }
-    })();
-
-    const isGemini4 = selectedModel.startsWith('gemini-4');
-    const supportsThinkingConfig =
-      selectedModel.startsWith('gemini-3') || selectedModel.startsWith('gemini-4');
-
-    const config: Record<string, unknown> = {
-      systemInstruction: systemInstruction || undefined,
-      maxOutputTokens: typeof maxOutputTokens === 'number' ? maxOutputTokens : undefined,
-      abortSignal: controller.signal,
+      if (isGemini3Or4) {
+        cfg.thinkingConfig = { thinkingLevel: mappedThinkingLevel };
+      } else if (isGemini25) {
+        const budget =
+          thinkingLevel === 'high' || thinkingLevel === 'astra'
+            ? 4096
+            : thinkingLevel === 'medium'
+            ? 512
+            : 0;
+        cfg.thinkingConfig = { thinkingBudget: budget };
+      }
+      if (enableSearch === true) {
+        cfg.tools = [{ googleSearch: {} }];
+      }
+      return cfg;
     };
 
-    if (!isGemini4 && typeof temperature === 'number') {
-      config.temperature = temperature;
-    }
-    if (supportsThinkingConfig) {
-      config.thinkingConfig = { thinkingLevel: mappedThinkingLevel };
-    }
-    if (enableSearch !== false) {
-      config.tools = [{ googleSearch: {} }];
-    }
+    const writeSse = (payload: Record<string, unknown>) => {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      (res as unknown as { flush?: () => void }).flush?.();
+    };
 
-    try {
+    const runModelStream = async (modelName: string) => {
       const stream = await ai.models.generateContentStream({
-        model: selectedModel,
-        contents,
-        config,
+        model: modelName,
+        contents: sanitizedContents,
+        config: buildConfigForModel(modelName),
       });
 
       const collectedSources = new Map<string, { title: string; url: string }>();
+      let emittedText = false;
 
       for await (const chunk of stream) {
         if (controller.signal.aborted) break;
         const text = chunk.text ?? '';
         if (text) {
-          res.write(`data: ${JSON.stringify({ text })}\n\n`);
+          emittedText = true;
+          writeSse({ text });
         }
         const candidates = (chunk as {
           candidates?: Array<{
@@ -464,13 +514,38 @@ async function startServer() {
       }
 
       if (collectedSources.size > 0) {
-        res.write(
-          `data: ${JSON.stringify({
-            groundingSources: Array.from(collectedSources.values()).slice(0, 8),
-          })}\n\n`
-        );
+        writeSse({
+          groundingSources: Array.from(collectedSources.values()).slice(0, 8),
+        });
       }
-      res.write(`data: ${JSON.stringify({ done: true, modelUsed: selectedModel })}\n\n`);
+      return emittedText;
+    };
+
+    try {
+      let actualModel = selectedModel;
+      let emittedText = false;
+      try {
+        emittedText = await runModelStream(actualModel);
+      } catch (primaryErr: unknown) {
+        if (controller.signal.aborted) throw primaryErr;
+        if (actualModel === 'gemini-3.1-flash-lite') {
+          actualModel = 'gemini-4-hydrogen';
+          emittedText = await runModelStream(actualModel);
+        } else {
+          throw primaryErr;
+        }
+      }
+
+      if (!emittedText && !controller.signal.aborted) {
+        writeSse({
+          error: 'The Gemini model returned an empty response. Please try again or switch models.',
+          status: 502,
+        });
+        res.end();
+        return;
+      }
+
+      writeSse({ done: true, modelUsed: actualModel });
       res.end();
     } catch (err: unknown) {
       if (controller.signal.aborted) {
@@ -482,7 +557,7 @@ async function startServer() {
         typeof (err as { status?: number })?.status === 'number'
           ? (err as { status: number }).status
           : 500;
-      res.write(`data: ${JSON.stringify({ error: message, status })}\n\n`);
+      writeSse({ error: message, status });
       res.end();
     }
   });
@@ -1318,6 +1393,7 @@ async function startServer() {
 
   if (isProduction) {
     const distPath = path.resolve(__dirname, 'dist');
+    app.use('/nou-ai', express.static(distPath));
     app.use(express.static(distPath));
     app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distPath, 'index.html'));
