@@ -10,6 +10,7 @@ import type {
   ChatMessage,
   ChatSession,
   CustomEndpointConfig,
+  CustomInstructionItem,
   DriveFolderMap,
   DriveSyncedFile,
   EndpointProtocol,
@@ -19,6 +20,7 @@ import type {
   ProviderId,
   StoredProviderKey,
   ThemePreference,
+  ThinkingLevelOption,
   ToolModeId,
   UserProfile,
 } from '../types';
@@ -33,6 +35,7 @@ const STORAGE_KEYS = {
   THEME_PREF: 'nou_ai_theme_pref_v2',
   GUEST_MODE: 'nou_ai_guest_mode_v1',
   INTEGRATIONS: 'nou_ai_integrations_v1',
+  CUSTOM_INSTRUCTIONS: 'nou_ai_custom_instructions_v1',
   WORKSPACE_TOKEN_ALLOWANCE: 'nou_ai_ws_token_allowance_v1',
   WORKSPACE_TOKENS_USED: 'nou_ai_ws_tokens_used_v1',
 };
@@ -124,7 +127,11 @@ const DEFAULT_GENERATION_PARAMS: GenerationParams = {
   customSystemInstructions: '',
 };
 
-function createEmptyChat(presetId = 'general', toolMode: ToolModeId = 'general'): ChatSession {
+function createEmptyChat(
+  presetId = 'general',
+  toolMode: ToolModeId = 'general',
+  thinkingLevel: ThinkingLevelOption = 'medium'
+): ChatSession {
   const now = Date.now();
   return {
     id: `chat-${now}-${Math.random().toString(36).slice(2, 7)}`,
@@ -134,6 +141,7 @@ function createEmptyChat(presetId = 'general', toolMode: ToolModeId = 'general')
     pinned: false,
     presetId,
     toolMode,
+    thinkingLevel,
     selectedMode: 'auto',
     generationParams: { ...DEFAULT_GENERATION_PARAMS },
     messages: [],
@@ -176,7 +184,7 @@ interface WorkspaceState {
   isApiKeyModalOpen: boolean;
   isDriveModalOpen: boolean;
   isSettingsModalOpen: boolean;
-  settingsTab: 'integrations' | 'api-keys' | 'appearance';
+  settingsTab: 'integrations' | 'instructions' | 'api-keys' | 'appearance';
 
   // Chats & Artifacts
   chats: ChatSession[];
@@ -184,8 +192,9 @@ interface WorkspaceState {
   artifacts: Record<string, ArtifactItem>;
   isStreaming: boolean;
 
-  // Integrations
+  // Integrations & Persistent Training Instructions
   integrations: Record<IntegrationId, IntegrationState>;
+  customInstructions: CustomInstructionItem[];
 
   // Multi-Provider Keys, Custom Endpoints, Priority Queue & Token Accounting
   priorityOrder: ProviderId[];
@@ -208,7 +217,10 @@ interface WorkspaceState {
   setSidebarOpen: (open: boolean) => void;
   setApiKeyModalOpen: (open: boolean) => void;
   setDriveModalOpen: (open: boolean) => void;
-  setSettingsModalOpen: (open: boolean, tab?: 'integrations' | 'api-keys' | 'appearance') => void;
+  setSettingsModalOpen: (
+    open: boolean,
+    tab?: 'integrations' | 'instructions' | 'api-keys' | 'appearance'
+  ) => void;
   setActiveArtifactId: (id: string | null) => void;
 
   enterGuestWorkspace: () => void;
@@ -224,6 +236,10 @@ interface WorkspaceState {
   connectIntegration: (id: IntegrationId, data: { accountLabel?: string; token?: string }) => void;
   disconnectIntegration: (id: IntegrationId) => void;
 
+  addCustomInstruction: (text: string, title?: string) => void;
+  toggleCustomInstruction: (id: string) => void;
+  deleteCustomInstruction: (id: string) => void;
+
   createNewChat: (presetId?: string, toolMode?: ToolModeId) => string;
   selectChat: (chatId: string) => void;
   deleteChat: (chatId: string) => void;
@@ -231,6 +247,7 @@ interface WorkspaceState {
   updateChatDraft: (chatId: string, draft: string) => void;
   updateChatPreset: (chatId: string, presetId: string) => void;
   updateChatToolMode: (chatId: string, toolMode: ToolModeId) => void;
+  updateChatThinkingLevel: (chatId: string, thinkingLevel: ThinkingLevelOption) => void;
   updateChatMode: (chatId: string, mode: string) => void;
   setChatGenerationParams: (chatId: string, params: Partial<GenerationParams>) => void;
   forkChatAtMessage: (chatId: string, messageId: string) => string;
@@ -306,6 +323,7 @@ const initialChats = (initialChatsRaw.length > 0 ? initialChatsRaw : [createEmpt
   (c) => ({
     ...c,
     toolMode: c.toolMode || 'general',
+    thinkingLevel: c.thinkingLevel || 'medium',
     generationParams: c.generationParams ?? { ...DEFAULT_GENERATION_PARAMS },
   })
 );
@@ -374,6 +392,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   isStreaming: false,
 
   integrations: mergedIntegrations,
+  customInstructions: safeReadJson<CustomInstructionItem[]>(
+    STORAGE_KEYS.CUSTOM_INSTRUCTIONS,
+    []
+  ),
 
   priorityOrder: initialVault.priorityOrder,
   storedKeys: initialVault.storedKeys,
@@ -555,6 +577,35 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({ integrations: next });
   },
 
+  addCustomInstruction: (text, title) => {
+    const cleanText = text.trim();
+    if (!cleanText) return;
+    const item: CustomInstructionItem = {
+      id: `inst-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title: title?.trim() || cleanText.slice(0, 40),
+      text: cleanText,
+      enabled: true,
+      createdAt: Date.now(),
+    };
+    const next = [item, ...get().customInstructions];
+    safeWriteJson(STORAGE_KEYS.CUSTOM_INSTRUCTIONS, next);
+    set({ customInstructions: next });
+  },
+
+  toggleCustomInstruction: (id) => {
+    const next = get().customInstructions.map((item) =>
+      item.id === id ? { ...item, enabled: !item.enabled } : item
+    );
+    safeWriteJson(STORAGE_KEYS.CUSTOM_INSTRUCTIONS, next);
+    set({ customInstructions: next });
+  },
+
+  deleteCustomInstruction: (id) => {
+    const next = get().customInstructions.filter((item) => item.id !== id);
+    safeWriteJson(STORAGE_KEYS.CUSTOM_INSTRUCTIONS, next);
+    set({ customInstructions: next });
+  },
+
   createNewChat: (presetId = 'general', toolMode = 'general') => {
     const chat = createEmptyChat(presetId, toolMode);
     const chats = [chat, ...get().chats];
@@ -605,6 +656,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   updateChatToolMode: (chatId, toolMode) => {
     const chats = get().chats.map((c) => (c.id === chatId ? { ...c, toolMode } : c));
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    set({ chats });
+  },
+
+  updateChatThinkingLevel: (chatId, thinkingLevel) => {
+    const chats = get().chats.map((c) =>
+      c.id === chatId ? { ...c, thinkingLevel } : c
+    );
     safeWriteJson(STORAGE_KEYS.CHATS, chats);
     set({ chats });
   },
@@ -952,9 +1011,24 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   removeProviderKey: (provider) => {
     const nextStored = { ...get().storedKeys };
     const nextDecrypted = { ...get().decryptedKeys };
+    const nextSelectedModels = { ...get().selectedModelsByProvider };
     delete nextStored[provider];
     delete nextDecrypted[provider];
-    set({ storedKeys: nextStored, decryptedKeys: nextDecrypted });
+    delete nextSelectedModels[provider];
+
+    const chats = get().chats.map((c) =>
+      c.selectedMode.startsWith(`${provider}:`)
+        ? { ...c, selectedMode: 'auto' }
+        : c
+    );
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+
+    set({
+      storedKeys: nextStored,
+      decryptedKeys: nextDecrypted,
+      selectedModelsByProvider: nextSelectedModels,
+      chats,
+    });
     persistStateVault(get());
     void get().syncAccountKeyringToDrive();
   },
@@ -997,7 +1071,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const nextDecryptedCustom = { ...get().decryptedCustomKeys };
     delete nextCustom[id];
     delete nextDecryptedCustom[id];
-    set({ customEndpoints: nextCustom, decryptedCustomKeys: nextDecryptedCustom });
+
+    const chats = get().chats.map((c) =>
+      c.selectedMode.startsWith(`custom:${id}:`)
+        ? { ...c, selectedMode: 'auto' }
+        : c
+    );
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+
+    set({
+      customEndpoints: nextCustom,
+      decryptedCustomKeys: nextDecryptedCustom,
+      chats,
+    });
     persistStateVault(get());
     void get().syncAccountKeyringToDrive();
   },

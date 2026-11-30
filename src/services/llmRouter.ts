@@ -5,8 +5,10 @@ import type {
   CustomEndpointConfig,
   EndpointProtocol,
   FailoverNotice,
+  GroundingSource,
   ModelOption,
   ProviderId,
+  ThinkingLevelOption,
 } from '../types';
 import {
   describeFailoverReason,
@@ -27,6 +29,8 @@ export interface RouteStreamOptions {
   decryptedCustomKeys?: Record<string, string>;
   temperature?: number;
   maxOutputTokens?: number;
+  thinkingLevel?: ThinkingLevelOption;
+  enableSearch?: boolean;
   signal?: AbortSignal;
   onToken: (
     chunk: string,
@@ -34,6 +38,7 @@ export interface RouteStreamOptions {
     activeModel: string,
     activeProviderLabel: string
   ) => void;
+  onGroundingSources?: (sources: GroundingSource[]) => void;
   onFailover?: (notice: FailoverNotice) => void;
 }
 
@@ -43,6 +48,7 @@ export interface RouteStreamResult {
   providerLabel: string;
   modelUsed: string;
   failoverNotice?: FailoverNotice;
+  groundingSources?: GroundingSource[];
 }
 
 interface CandidateEntry {
@@ -110,14 +116,64 @@ class ProviderHttpError extends Error {
   }
 }
 
+const DIRECT_PROVIDER_BASES: Record<string, string> = {
+  openai: 'https://api.openai.com/v1',
+  anthropic: 'https://api.anthropic.com/v1',
+  groq: 'https://api.groq.com/openai/v1',
+  openrouter: 'https://openrouter.ai/api/v1',
+  deepseek: 'https://api.deepseek.com/v1',
+};
+
+function mapThinkingLevelString(level?: ThinkingLevelOption): string | undefined {
+  switch (level) {
+    case 'low':
+      return 'LOW';
+    case 'medium':
+      return 'MEDIUM';
+    case 'high':
+      return 'HIGH';
+    case 'astra':
+      return 'XHIGH';
+    default:
+      return undefined;
+  }
+}
+
+async function fetchWithStaticFallback(
+  proxyPath: '/api/llm/proxy' | '/api/llm/custom-proxy',
+  directUrl: string,
+  proxyPayload: Record<string, unknown>,
+  directInit: RequestInit
+): Promise<Response> {
+  try {
+    const res = await fetch(proxyPath, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(proxyPayload),
+      signal: directInit.signal,
+    });
+    const ct = res.headers.get('content-type') || '';
+    // Static hosts (GitHub Pages / web file managers) return 404 HTML for /api/*
+    if (res.status === 404 || ct.includes('text/html')) {
+      return fetch(directUrl, directInit);
+    }
+    return res;
+  } catch {
+    return fetch(directUrl, directInit);
+  }
+}
+
 async function streamServerGemini(params: {
   model: string;
   systemPrompt: string;
   messages: ChatMessage[];
   temperature?: number;
   maxOutputTokens?: number;
+  thinkingLevel?: ThinkingLevelOption;
+  enableSearch?: boolean;
   signal?: AbortSignal;
   onChunk: (text: string) => void;
+  onGrounding?: (sources: GroundingSource[]) => void;
 }): Promise<string> {
   const idToken = await getFirebaseIdToken();
   if (!idToken) {
@@ -156,9 +212,19 @@ async function streamServerGemini(params: {
       contents,
       temperature: params.temperature,
       maxOutputTokens: params.maxOutputTokens,
+      thinkingLevel: params.thinkingLevel,
+      enableSearch: params.enableSearch,
     }),
     signal: params.signal,
   });
+
+  const ct = res.headers.get('content-type') || '';
+  if (res.status === 404 || ct.includes('text/html')) {
+    throw new ProviderHttpError(
+      'Static hosting detected: add your Google AI Studio API key in API Keys & Connectors to chat directly from the browser.',
+      404
+    );
+  }
 
   if (!res.ok) {
     const errJson = await res.json().catch(() => ({ error: res.statusText }));
@@ -170,6 +236,9 @@ async function streamServerGemini(params: {
     (parsed) => {
       if (parsed.error) {
         throw new ProviderHttpError(String(parsed.error), Number(parsed.status) || 500);
+      }
+      if (Array.isArray(parsed.groundingSources) && params.onGrounding) {
+        params.onGrounding(parsed.groundingSources as GroundingSource[]);
       }
       return typeof parsed.text === 'string' ? parsed.text : '';
     },
@@ -185,8 +254,11 @@ async function streamByokGemini(params: {
   messages: ChatMessage[];
   temperature?: number;
   maxOutputTokens?: number;
+  thinkingLevel?: ThinkingLevelOption;
+  enableSearch?: boolean;
   signal?: AbortSignal;
   onChunk: (text: string) => void;
+  onGrounding?: (sources: GroundingSource[]) => void;
 }): Promise<string> {
   const contents = params.messages.map((msg) => {
     const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
@@ -203,29 +275,49 @@ async function streamByokGemini(params: {
     };
   });
 
+  let effectiveModel = params.model;
+  if (params.thinkingLevel === 'astra' && effectiveModel !== 'gemini-4-neon') {
+    effectiveModel = 'gemini-4-hydrogen';
+  }
+
   const base = (
     params.baseUrl || 'https://generativelanguage.googleapis.com/v1beta'
   ).replace(/\/+$/, '');
   const url = `${base}/models/${encodeURIComponent(
-    params.model
+    effectiveModel
   )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(params.apiKey)}`;
 
-  const generationConfig: Record<string, number> = {};
-  if (typeof params.temperature === 'number') generationConfig.temperature = params.temperature;
+  const isGemini4 = effectiveModel.startsWith('gemini-4');
+  const supportsThinking =
+    effectiveModel.startsWith('gemini-3') || effectiveModel.startsWith('gemini-4');
+
+  const generationConfig: Record<string, unknown> = {};
+  if (!isGemini4 && typeof params.temperature === 'number') {
+    generationConfig.temperature = params.temperature;
+  }
   if (typeof params.maxOutputTokens === 'number') {
     generationConfig.maxOutputTokens = params.maxOutputTokens;
+  }
+  const mappedLevel = mapThinkingLevelString(params.thinkingLevel);
+  if (supportsThinking && mappedLevel) {
+    generationConfig.thinkingConfig = { thinkingLevel: mappedLevel };
+  }
+
+  const bodyPayload: Record<string, unknown> = {
+    systemInstruction: params.systemPrompt
+      ? { parts: [{ text: params.systemPrompt }] }
+      : undefined,
+    contents,
+    generationConfig: Object.keys(generationConfig).length > 0 ? generationConfig : undefined,
+  };
+  if (params.enableSearch !== false) {
+    bodyPayload.tools = [{ googleSearch: {} }];
   }
 
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      systemInstruction: params.systemPrompt
-        ? { parts: [{ text: params.systemPrompt }] }
-        : undefined,
-      contents,
-      generationConfig: Object.keys(generationConfig).length > 0 ? generationConfig : undefined,
-    }),
+    body: JSON.stringify(bodyPayload),
     signal: params.signal,
   });
 
@@ -234,16 +326,36 @@ async function streamByokGemini(params: {
     throw new ProviderHttpError(errText, res.status);
   }
 
-  return readSseTextStream(
+  const collected = new Map<string, GroundingSource>();
+  const text = await readSseTextStream(
     res,
     (parsed) => {
       const candidates = parsed.candidates as
-        | Array<{ content?: { parts?: Array<{ text?: string }> } }>
+        | Array<{
+            content?: { parts?: Array<{ text?: string }> };
+            groundingMetadata?: {
+              groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+            };
+          }>
         | undefined;
+      const chunks = candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+      for (const ch of chunks) {
+        if (ch.web?.uri) {
+          collected.set(ch.web.uri, {
+            url: ch.web.uri,
+            title: ch.web.title || ch.web.uri,
+          });
+        }
+      }
       return candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
     },
     params.onChunk
   );
+
+  if (collected.size > 0 && params.onGrounding) {
+    params.onGrounding(Array.from(collected.values()).slice(0, 8));
+  }
+  return text;
 }
 
 async function streamOpenAiCompatible(params: {
@@ -304,28 +416,38 @@ async function streamOpenAiCompatible(params: {
   if (typeof params.maxOutputTokens === 'number') requestBody.max_tokens = params.maxOutputTokens;
 
   const isCustom = Boolean(params.customBaseUrl);
-  const res = await fetch(isCustom ? '/api/llm/custom-proxy' : '/api/llm/proxy', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(
-      isCustom
-        ? {
-            baseUrl: params.customBaseUrl,
-            endpointPath: '/chat/completions',
-            method: 'POST',
-            headers,
-            body: requestBody,
-          }
-        : {
-            provider: params.provider,
-            endpointPath: '/chat/completions',
-            method: 'POST',
-            headers,
-            body: requestBody,
-          }
-    ),
-    signal: params.signal,
-  });
+  const directBase = (params.customBaseUrl || DIRECT_PROVIDER_BASES[params.provider] || '').replace(
+    /\/+$/,
+    ''
+  );
+  const res = await fetchWithStaticFallback(
+    isCustom ? '/api/llm/custom-proxy' : '/api/llm/proxy',
+    `${directBase}/chat/completions`,
+    isCustom
+      ? {
+          baseUrl: params.customBaseUrl,
+          endpointPath: '/chat/completions',
+          method: 'POST',
+          headers,
+          body: requestBody,
+        }
+      : {
+          provider: params.provider,
+          endpointPath: '/chat/completions',
+          method: 'POST',
+          headers,
+          body: requestBody,
+        },
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...headers,
+      },
+      body: JSON.stringify(requestBody),
+      signal: params.signal,
+    }
+  );
 
   if (!res.ok) {
     const errText = await res.text().catch(() => res.statusText);
@@ -630,12 +752,17 @@ export async function streamWithAutoFailover(
     }
 
     let streamedAnyToken = false;
+    let collectedGroundingSources: GroundingSource[] = [];
 
     try {
       let fullText = '';
       const onChunk = (chunk: string) => {
         streamedAnyToken = true;
         options.onToken(chunk, candidate.providerId, candidate.model, candidate.providerLabel);
+      };
+      const onGrounding = (sources: GroundingSource[]) => {
+        collectedGroundingSources = sources;
+        options.onGroundingSources?.(sources);
       };
 
       if (candidate.kind === 'custom' && candidate.customEndpoint && candidate.customApiKey) {
@@ -649,8 +776,11 @@ export async function streamWithAutoFailover(
             messages: guarded.trimmedMessages,
             temperature: options.temperature,
             maxOutputTokens: options.maxOutputTokens,
+            thinkingLevel: options.thinkingLevel,
+            enableSearch: options.enableSearch,
             signal: options.signal,
             onChunk,
+            onGrounding,
           });
         } else if (ep.protocol === 'anthropic') {
           fullText = await streamAnthropic({
@@ -686,8 +816,11 @@ export async function streamWithAutoFailover(
           messages: guarded.trimmedMessages,
           temperature: options.temperature,
           maxOutputTokens: options.maxOutputTokens,
+          thinkingLevel: options.thinkingLevel,
+          enableSearch: options.enableSearch,
           signal: options.signal,
           onChunk,
+          onGrounding,
         });
       } else if (candidate.providerId === 'gemini') {
         fullText = await streamByokGemini({
@@ -697,8 +830,11 @@ export async function streamWithAutoFailover(
           messages: guarded.trimmedMessages,
           temperature: options.temperature,
           maxOutputTokens: options.maxOutputTokens,
+          thinkingLevel: options.thinkingLevel,
+          enableSearch: options.enableSearch,
           signal: options.signal,
           onChunk,
+          onGrounding,
         });
       } else if (candidate.providerId === 'anthropic') {
         fullText = await streamAnthropic({
@@ -733,6 +869,8 @@ export async function streamWithAutoFailover(
         providerLabel: candidate.providerLabel,
         modelUsed: candidate.model,
         failoverNotice,
+        groundingSources:
+          collectedGroundingSources.length > 0 ? collectedGroundingSources : undefined,
       };
     } catch (err: unknown) {
       if (options.signal?.aborted) {
@@ -1027,3 +1165,136 @@ export async function testCustomEndpoint(params: {
 export function attachmentsHaveImages(attachments: Attachment[]): boolean {
   return attachments.some((a) => a.kind === 'image');
 }
+
+export async function generateWorkspaceImage(params: {
+  prompt: string;
+  byokGeminiKey?: string;
+}): Promise<{
+  images: Array<{ dataUrl: string; mimeType: string }>;
+  text: string;
+  modelUsed: string;
+  groundingSources: GroundingSource[];
+}> {
+  const idToken = await getFirebaseIdToken();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (idToken) headers.Authorization = `Bearer ${idToken}`;
+  if (params.byokGeminiKey) headers['x-gemini-api-key'] = params.byokGeminiKey;
+
+  const res = await fetch('/api/gemini/generate-image', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ prompt: params.prompt }),
+  });
+
+  const ct = res.headers.get('content-type') || '';
+  if ((res.status === 404 || ct.includes('text/html')) && params.byokGeminiKey) {
+    // Direct client fallback for static GitHub Pages deployments with BYOK Gemini key
+    const directRes = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite-image:generateContent?key=${encodeURIComponent(
+        params.byokGeminiKey
+      )}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: params.prompt }] }],
+          generationConfig: { responseModalities: ['IMAGE', 'TEXT'] },
+        }),
+      }
+    );
+    if (!directRes.ok) {
+      const errText = await directRes.text().catch(() => directRes.statusText);
+      throw new Error(errText || 'Direct Gemini image generation failed.');
+    }
+    const directJson = (await directRes.json()) as {
+      candidates?: Array<{
+        content?: {
+          parts?: Array<{ text?: string; inlineData?: { data?: string; mimeType?: string } }>;
+        };
+      }>;
+    };
+    const parts = directJson.candidates?.[0]?.content?.parts ?? [];
+    const images: Array<{ dataUrl: string; mimeType: string }> = [];
+    const texts: string[] = [];
+    for (const p of parts) {
+      if (p.inlineData?.data) {
+        const mime = p.inlineData.mimeType || 'image/png';
+        images.push({ mimeType: mime, dataUrl: `data:${mime};base64,${p.inlineData.data}` });
+      } else if (p.text) {
+        texts.push(p.text);
+      }
+    }
+    if (images.length === 0) throw new Error('No image was returned.');
+    return {
+      images,
+      text: texts.join('\n').trim(),
+      modelUsed: 'gemini-3.1-flash-lite-image',
+      groundingSources: [],
+    };
+  }
+
+  if (!res.ok) {
+    const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(errJson?.error || `Image generation returned HTTP ${res.status}`);
+  }
+
+  const data = (await res.json()) as {
+    images: Array<{ dataUrl: string; mimeType: string }>;
+    text?: string;
+    modelUsed?: string;
+    groundingSources?: GroundingSource[];
+  };
+  return {
+    images: data.images ?? [],
+    text: data.text ?? '',
+    modelUsed: data.modelUsed || 'gemini-nano-banana-2.1',
+    groundingSources: data.groundingSources ?? [],
+  };
+}
+
+export async function generateWorkspaceVideo(params: {
+  prompt: string;
+  duration?: '4s' | '6s' | '8s';
+  aspectRatio?: '16:9' | '9:16' | '1:1';
+  byokGeminiKey?: string;
+}): Promise<{
+  videoDataUrl: string;
+  mimeType: string;
+  modelUsed: string;
+  summary: string;
+}> {
+  const idToken = await getFirebaseIdToken();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (idToken) headers.Authorization = `Bearer ${idToken}`;
+  if (params.byokGeminiKey) headers['x-gemini-api-key'] = params.byokGeminiKey;
+
+  const res = await fetch('/api/gemini/generate-video', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      prompt: params.prompt,
+      duration: params.duration || '8s',
+      aspectRatio: params.aspectRatio || '16:9',
+    }),
+  });
+
+  const ct = res.headers.get('content-type') || '';
+  if (res.status === 404 || ct.includes('text/html')) {
+    throw new Error(
+      'Video generation requires an active backend server endpoint (/api/gemini/generate-video).'
+    );
+  }
+
+  if (!res.ok) {
+    const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(errJson?.error || `Video generation returned HTTP ${res.status}`);
+  }
+
+  return (await res.json()) as {
+    videoDataUrl: string;
+    mimeType: string;
+    modelUsed: string;
+    summary: string;
+  };
+}
+

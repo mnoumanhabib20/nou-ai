@@ -5,11 +5,12 @@ import { DriveWorkspaceModal } from './components/DriveWorkspaceModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SignInLanding } from './components/SignInLanding';
 import {
+  authorizeGoogleWorkspaceScopes,
   checkServerSessionStatus,
   initGoogleAuth,
   initializeDriveWorkspaceFolders,
   listDriveWorkspaceFiles,
-  signInWithGoogleDrive,
+  signInBasicGoogle,
   signOutGoogle,
 } from './services/googleDriveService';
 import { useWorkspaceStore } from './store/useWorkspaceStore';
@@ -39,6 +40,10 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
 
   const setupDriveAndAccountKeyring = async (token: string, profile: UserProfile) => {
+    if (!token) {
+      setNeedsDriveReauth(true, profile);
+      return undefined;
+    }
     setDriveSyncStatus('initializing');
     try {
       const folders = await initializeDriveWorkspaceFolders(token);
@@ -70,7 +75,11 @@ export default function App() {
         void checkServerSessionStatus().then((status) => {
           setServerOwnerAuthorized(status.serverKeyAvailable);
         });
-        void setupDriveAndAccountKeyring(token, profile);
+        if (token) {
+          void setupDriveAndAccountKeyring(token, profile);
+        } else {
+          setNeedsDriveReauth(true, profile);
+        }
       },
       (existingUser) => {
         if (existingUser) {
@@ -92,10 +101,42 @@ export default function App() {
     };
   }, []);
 
+  /**
+   * Standard Google Sign-In uses basic profile/email scopes so unverified Workspace scopes
+   * never block users with Error 403 access_denied.
+   */
   const handleGoogleSignIn = async () => {
     setAuthError(null);
     try {
-      const { profile, accessToken } = await signInWithGoogleDrive();
+      const { profile, accessToken } = await signInBasicGoogle();
+      setAuthenticatedUser(profile);
+      const status = await checkServerSessionStatus();
+      setServerOwnerAuthorized(status.serverKeyAvailable);
+      if (accessToken) {
+        const folders = await setupDriveAndAccountKeyring(accessToken, profile);
+        if (folders) {
+          setAuthenticatedUser(profile, folders);
+        }
+      } else {
+        setNeedsDriveReauth(true, profile);
+      }
+    } catch (err: unknown) {
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : 'Google Sign-In failed. You can still use Guest Local Workspace with your own API key.'
+      );
+    }
+  };
+
+  /**
+   * Explicit Google Workspace scopes consent (Drive, Sheets, Docs, Gmail, Calendar, Tasks),
+   * invoked when the user explicitly clicks Connect Drive / Workspace inside the app.
+   */
+  const handleWorkspaceDriveAuth = async () => {
+    setAuthError(null);
+    try {
+      const { profile, accessToken } = await authorizeGoogleWorkspaceScopes();
       setAuthenticatedUser(profile);
       const [status, folders] = await Promise.all([
         checkServerSessionStatus(),
@@ -106,11 +147,12 @@ export default function App() {
         setAuthenticatedUser(profile, folders);
       }
     } catch (err: unknown) {
-      setAuthError(
+      const msg =
         err instanceof Error
           ? err.message
-          : 'Google Sign-In failed. You can still use Guest Local Workspace with your own API key.'
-      );
+          : 'Google Workspace authorization could not be completed.';
+      setDriveSyncStatus('error', msg);
+      setAuthError(msg);
     }
   };
 
@@ -129,7 +171,7 @@ export default function App() {
         />
       ) : (
         <ChatWorkspace
-          onGoogleSignIn={handleGoogleSignIn}
+          onGoogleSignIn={handleWorkspaceDriveAuth}
           onSignOut={handleSignOut}
         />
       )}
@@ -143,13 +185,13 @@ export default function App() {
       <DriveWorkspaceModal
         isOpen={isDriveModalOpen}
         onClose={() => setDriveModalOpen(false)}
-        onGoogleSignIn={handleGoogleSignIn}
+        onGoogleSignIn={handleWorkspaceDriveAuth}
       />
 
       <SettingsModal
         isOpen={isSettingsModalOpen}
         onClose={() => setSettingsModalOpen(false)}
-        onGoogleSignIn={handleGoogleSignIn}
+        onGoogleSignIn={handleWorkspaceDriveAuth}
       />
     </>
   );

@@ -288,53 +288,91 @@ async function startServer() {
   });
 
   /**
+   * Resolves a Gemini API key securely: verified workspace owner uses server GEMINI_API_KEY;
+   * non-owner or guest users may pass their own BYOK key via x-gemini-api-key header.
+   */
+  async function resolveGeminiApiKeyForRequest(
+    req: Request
+  ): Promise<{ apiKey: string; errorStatus?: number; errorMessage?: string; code?: string }> {
+    const byokKey = String(req.headers['x-gemini-api-key'] || '').trim();
+    if (byokKey) {
+      return { apiKey: byokKey };
+    }
+    const caller = await verifyFirebaseCaller(req);
+    if (!caller) {
+      return {
+        apiKey: '',
+        errorStatus: 401,
+        code: 'AUTH_REQUIRED',
+        errorMessage:
+          'Guest mode cannot use the host API key. Sign in with Google or add an API key (or custom provider link + key) in API Keys & Connectors.',
+      };
+    }
+    if (!caller.isOwner) {
+      return {
+        apiKey: '',
+        errorStatus: 403,
+        code: 'OWNER_ONLY_KEY',
+        errorMessage:
+          'Please connect your personal Google AI Studio key or custom provider key for this Google account.',
+      };
+    }
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return {
+        apiKey: '',
+        errorStatus: 429,
+        code: 'NO_SERVER_KEY',
+        errorMessage: 'Server Gemini key is not configured in environment variables.',
+      };
+    }
+    return { apiKey };
+  }
+
+  /**
    * Server-side streaming Gemini endpoint using @google/genai.
    * Strictly gated so Guest users NEVER consume the owner's GEMINI_API_KEY.
    */
   app.post('/api/gemini/stream', async (req: Request, res: Response) => {
-    const caller = await verifyFirebaseCaller(req);
-    if (!caller) {
-      res.status(401).json({
-        error:
-          'Guest mode cannot use the host API key. Sign in with Google or add an API key (or custom provider link + key) in API Keys & Connectors.',
-        code: 'AUTH_REQUIRED',
-      });
-      return;
-    }
-    if (!caller.isOwner) {
-      res.status(403).json({
-        error:
-          'Please connect your personal Google AI Studio key or custom provider key for this Google account.',
-        code: 'OWNER_ONLY_KEY',
+    const resolved = await resolveGeminiApiKeyForRequest(req);
+    if (!resolved.apiKey) {
+      res.status(resolved.errorStatus || 401).json({
+        error: resolved.errorMessage,
+        code: resolved.code,
       });
       return;
     }
 
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      res.status(429).json({
-        error: 'Server Gemini key is not configured in environment variables.',
-        code: 'NO_SERVER_KEY',
-      });
-      return;
-    }
-
-    const { model, systemInstruction, contents, temperature, maxOutputTokens } = req.body as {
+    const {
+      model,
+      systemInstruction,
+      contents,
+      temperature,
+      maxOutputTokens,
+      thinkingLevel,
+      enableSearch,
+    } = req.body as {
       model?: string;
       systemInstruction?: string;
       contents?: GeminiStreamTurn[];
       temperature?: number;
       maxOutputTokens?: number;
+      thinkingLevel?: 'low' | 'medium' | 'high' | 'astra';
+      enableSearch?: boolean;
     };
 
-    const selectedModel = model || 'gemini-3.1-flash-lite';
+    let selectedModel = model || 'gemini-3.1-flash-lite';
+    if (thinkingLevel === 'astra' && selectedModel !== 'gemini-4-neon') {
+      selectedModel = 'gemini-4-hydrogen';
+    }
+
     if (!Array.isArray(contents) || contents.length === 0) {
       res.status(400).json({ error: 'Missing contents array' });
       return;
     }
 
     const ai = new GoogleGenAI({
-      apiKey,
+      apiKey: resolved.apiKey,
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
@@ -355,25 +393,51 @@ async function startServer() {
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
-    const thinkingConfig =
-      selectedModel === 'gemini-3.1-flash-lite'
-        ? { thinkingLevel: ThinkingLevel.MINIMAL }
-        : selectedModel === 'gemini-4-hydrogen'
-        ? { thinkingLevel: ThinkingLevel.LOW }
-        : undefined;
+    const mappedThinkingLevel = (() => {
+      switch (thinkingLevel) {
+        case 'low':
+          return ThinkingLevel.LOW;
+        case 'medium':
+          return ThinkingLevel.MEDIUM;
+        case 'high':
+          return ThinkingLevel.HIGH;
+        case 'astra':
+          return 'XHIGH' as ThinkingLevel;
+        default:
+          return selectedModel === 'gemini-3.1-flash-lite'
+            ? ThinkingLevel.MINIMAL
+            : ThinkingLevel.LOW;
+      }
+    })();
+
+    const isGemini4 = selectedModel.startsWith('gemini-4');
+    const supportsThinkingConfig =
+      selectedModel.startsWith('gemini-3') || selectedModel.startsWith('gemini-4');
+
+    const config: Record<string, unknown> = {
+      systemInstruction: systemInstruction || undefined,
+      maxOutputTokens: typeof maxOutputTokens === 'number' ? maxOutputTokens : undefined,
+      abortSignal: controller.signal,
+    };
+
+    if (!isGemini4 && typeof temperature === 'number') {
+      config.temperature = temperature;
+    }
+    if (supportsThinkingConfig) {
+      config.thinkingConfig = { thinkingLevel: mappedThinkingLevel };
+    }
+    if (enableSearch !== false) {
+      config.tools = [{ googleSearch: {} }];
+    }
 
     try {
       const stream = await ai.models.generateContentStream({
         model: selectedModel,
         contents,
-        config: {
-          systemInstruction: systemInstruction || undefined,
-          temperature: typeof temperature === 'number' ? temperature : undefined,
-          maxOutputTokens: typeof maxOutputTokens === 'number' ? maxOutputTokens : undefined,
-          thinkingConfig,
-          abortSignal: controller.signal,
-        },
+        config,
       });
+
+      const collectedSources = new Map<string, { title: string; url: string }>();
 
       for await (const chunk of stream) {
         if (controller.signal.aborted) break;
@@ -381,8 +445,32 @@ async function startServer() {
         if (text) {
           res.write(`data: ${JSON.stringify({ text })}\n\n`);
         }
+        const candidates = (chunk as {
+          candidates?: Array<{
+            groundingMetadata?: {
+              groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+            };
+          }>;
+        }).candidates;
+        const chunks = candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+        for (const gChunk of chunks) {
+          if (gChunk.web?.uri) {
+            collectedSources.set(gChunk.web.uri, {
+              url: gChunk.web.uri,
+              title: gChunk.web.title || gChunk.web.uri,
+            });
+          }
+        }
       }
-      res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+
+      if (collectedSources.size > 0) {
+        res.write(
+          `data: ${JSON.stringify({
+            groundingSources: Array.from(collectedSources.values()).slice(0, 8),
+          })}\n\n`
+        );
+      }
+      res.write(`data: ${JSON.stringify({ done: true, modelUsed: selectedModel })}\n\n`);
       res.end();
     } catch (err: unknown) {
       if (controller.signal.aborted) {
@@ -396,6 +484,212 @@ async function startServer() {
           : 500;
       res.write(`data: ${JSON.stringify({ error: message, status })}\n\n`);
       res.end();
+    }
+  });
+
+  /**
+   * Generates AI images + Google web/image grounded references.
+   */
+  app.post('/api/gemini/generate-image', async (req: Request, res: Response) => {
+    const resolved = await resolveGeminiApiKeyForRequest(req);
+    if (!resolved.apiKey) {
+      res.status(resolved.errorStatus || 401).json({
+        error: resolved.errorMessage,
+        code: resolved.code,
+      });
+      return;
+    }
+
+    const { prompt } = req.body as { prompt?: string };
+    if (!prompt?.trim()) {
+      res.status(400).json({ error: 'Missing image prompt' });
+      return;
+    }
+
+    const ai = new GoogleGenAI({
+      apiKey: resolved.apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+
+    const extractImageResponse = (response: unknown) => {
+      const r = response as {
+        candidates?: Array<{
+          content?: {
+            parts?: Array<{
+              text?: string;
+              inlineData?: { data?: string; mimeType?: string };
+            }>;
+          };
+          groundingMetadata?: {
+            groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+          };
+        }>;
+      };
+      const parts = r.candidates?.[0]?.content?.parts ?? [];
+      const images: Array<{ dataUrl: string; mimeType: string }> = [];
+      const textParts: string[] = [];
+      for (const part of parts) {
+        if (part.inlineData?.data) {
+          const mimeType = part.inlineData.mimeType || 'image/png';
+          images.push({
+            mimeType,
+            dataUrl: `data:${mimeType};base64,${part.inlineData.data}`,
+          });
+        } else if (part.text) {
+          textParts.push(part.text);
+        }
+      }
+      const groundingSources = (r.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [])
+        .filter((c) => Boolean(c.web?.uri))
+        .map((c) => ({
+          url: c.web!.uri!,
+          title: c.web!.title || c.web!.uri!,
+        }))
+        .slice(0, 6);
+
+      return { images, text: textParts.join('\n').trim(), groundingSources };
+    };
+
+    try {
+      let result: ReturnType<typeof extractImageResponse> | null = null;
+      let modelUsed = 'gemini-nano-banana-2.1';
+      try {
+        const resp = await ai.models.generateContent({
+          model: 'gemini-nano-banana-2.1',
+          contents: prompt.trim(),
+          config: {
+            responseModalities: ['IMAGE', 'TEXT'],
+            tools: [{ googleSearch: { searchTypes: { webSearch: {}, imageSearch: {} } } }],
+          },
+        });
+        result = extractImageResponse(resp);
+      } catch {
+        modelUsed = 'gemini-3.1-flash-lite-image';
+        const fallbackResp = await ai.models.generateContent({
+          model: 'gemini-3.1-flash-lite-image',
+          contents: prompt.trim(),
+          config: {
+            responseModalities: ['IMAGE', 'TEXT'],
+          },
+        });
+        result = extractImageResponse(fallbackResp);
+      }
+
+      if (!result || result.images.length === 0) {
+        res.status(502).json({
+          error: result?.text || 'No image was returned by the model. Try a more descriptive prompt.',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        modelUsed,
+        images: result.images,
+        text: result.text,
+        groundingSources: result.groundingSources,
+      });
+    } catch (err: unknown) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Image generation failed.',
+      });
+    }
+  });
+
+  /**
+   * Generates short AI videos via Gemini Interactions API (`gemini-omni-1.2-flash`).
+   */
+  app.post('/api/gemini/generate-video', async (req: Request, res: Response) => {
+    const resolved = await resolveGeminiApiKeyForRequest(req);
+    if (!resolved.apiKey) {
+      res.status(resolved.errorStatus || 401).json({
+        error: resolved.errorMessage,
+        code: resolved.code,
+      });
+      return;
+    }
+
+    const { prompt, duration, aspectRatio } = req.body as {
+      prompt?: string;
+      duration?: '4s' | '6s' | '8s';
+      aspectRatio?: '16:9' | '9:16' | '1:1';
+    };
+    if (!prompt?.trim()) {
+      res.status(400).json({ error: 'Missing video prompt' });
+      return;
+    }
+
+    const ai = new GoogleGenAI({
+      apiKey: resolved.apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+
+    try {
+      const interaction = await ai.interactions.create(
+        {
+          model: 'gemini-omni-1.2-flash',
+          input: prompt.trim(),
+          background: false,
+          store: false,
+          stream: false,
+          response_format: {
+            type: 'video',
+            aspect_ratio: aspectRatio || '16:9',
+            duration: duration || '8s',
+            resolution: '720p',
+          },
+        } as unknown as Parameters<typeof ai.interactions.create>[0],
+        { timeout: 300000 }
+      );
+
+      const typedInteraction = interaction as unknown as {
+        output_video?: { data?: string; mime_type?: string; uri?: string };
+        outputs?: Array<{
+          type?: string;
+          data?: string;
+          mime_type?: string;
+          uri?: string;
+          text?: string;
+        }>;
+      };
+
+      const videoOutput =
+        typedInteraction.output_video ||
+        typedInteraction.outputs?.find((o) => o.type === 'video' || o.mime_type?.startsWith('video/'));
+
+      let videoDataUrl = '';
+      const mimeType = videoOutput?.mime_type || 'video/mp4';
+
+      if (videoOutput?.data) {
+        videoDataUrl = `data:${mimeType};base64,${videoOutput.data}`;
+      } else if (videoOutput?.uri) {
+        const dl = await fetch(videoOutput.uri, {
+          headers: { 'x-goog-api-key': resolved.apiKey },
+        });
+        if (dl.ok) {
+          const buf = Buffer.from(await dl.arrayBuffer());
+          videoDataUrl = `data:${mimeType};base64,${buf.toString('base64')}`;
+        }
+      }
+
+      if (!videoDataUrl) {
+        res.status(502).json({
+          error: 'Video generation completed without a playable video payload. Please try another prompt.',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        modelUsed: 'gemini-omni-1.2-flash',
+        videoDataUrl,
+        mimeType,
+        summary: `Generated ${duration || '8s'} (${aspectRatio || '16:9'}) video with Gemini Omni.`,
+      });
+    } catch (err: unknown) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Video generation failed.',
+      });
     }
   });
 

@@ -29,13 +29,24 @@ const SUBFOLDERS = [
   '03_Chat_History_Backups',
 ] as const;
 
-const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
-const auth = getAuth(app);
-
-const googleProvider = new GoogleAuthProvider();
-for (const scope of DRIVE_SCOPES) {
-  googleProvider.addScope(scope);
+let auth: ReturnType<typeof getAuth> | null = null;
+try {
+  const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
+  auth = getAuth(app);
+} catch {
+  auth = null;
 }
+
+const basicGoogleProvider = new GoogleAuthProvider();
+basicGoogleProvider.addScope('profile');
+basicGoogleProvider.addScope('email');
+basicGoogleProvider.setCustomParameters({ prompt: 'select_account' });
+
+const workspaceGoogleProvider = new GoogleAuthProvider();
+for (const scope of DRIVE_SCOPES) {
+  workspaceGoogleProvider.addScope(scope);
+}
+workspaceGoogleProvider.setCustomParameters({ prompt: 'consent' });
 
 // Keep OAuth access token strictly in memory (never localStorage/sessionStorage)
 let isSigningIn = false;
@@ -51,41 +62,129 @@ export function toUserProfile(user: User): UserProfile {
   };
 }
 
+export function formatGoogleAuthError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  const code = (err as { code?: string })?.code || '';
+
+  if (
+    code === 'auth/unauthorized-domain' ||
+    raw.includes('unauthorized-domain')
+  ) {
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+    return `Domain "${host}" is not listed under Firebase Authorized Domains yet. Add it in Firebase Console -> Authentication -> Settings, or continue in Guest Local Workspace with your API key.`;
+  }
+
+  if (
+    raw.includes('access_denied') ||
+    raw.includes('verification') ||
+    raw.includes('403')
+  ) {
+    return 'Google Sign-In returned Error 403 (access_denied) because the Google Cloud OAuth Consent Screen is still in Testing mode or awaiting verification for this account. Add your email under Test Users or publish the app in Google Cloud Audience settings, or continue with Guest Local Workspace.';
+  }
+
+  if (code === 'auth/popup-closed-by-user') {
+    return 'Google Sign-In window was closed before completing login. Try again or continue as Guest.';
+  }
+
+  if (code === 'auth/popup-blocked') {
+    return 'Browser blocked the Google Sign-In popup. Allow popups for this site and click Sign in with Google again.';
+  }
+
+  return raw || 'Google Sign-In could not be completed. You can continue using Guest Local Workspace.';
+}
+
 export function initGoogleAuth(
   onAuthSuccess: (profile: UserProfile, token: string) => void,
   onNeedsAuth: (existingFirebaseUser: UserProfile | null) => void
 ) {
+  if (!auth) {
+    onNeedsAuth(null);
+    return () => {};
+  }
   return onAuthStateChanged(auth, (user: User | null) => {
-    if (user && cachedAccessToken) {
-      onAuthSuccess(toUserProfile(user), cachedAccessToken);
-    } else if (user && !isSigningIn) {
-      cachedAccessToken = null;
-      onNeedsAuth(toUserProfile(user));
-    } else if (!user) {
+    if (user) {
+      onAuthSuccess(toUserProfile(user), cachedAccessToken || '');
+    } else if (!isSigningIn) {
       cachedAccessToken = null;
       onNeedsAuth(null);
     }
   });
 }
 
-export async function signInWithGoogleDrive(): Promise<{
+export async function signInBasicGoogle(): Promise<{
   profile: UserProfile;
   accessToken: string;
 }> {
+  if (!auth) {
+    throw new Error('Google Sign-In is unavailable in this environment.');
+  }
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, googleProvider);
+    const result = await signInWithPopup(auth, basicGoogleProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error('Google sign-in completed, but no Workspace access token was returned.');
+    const token = credential?.accessToken || '';
+    if (token) {
+      cachedAccessToken = token;
     }
-    cachedAccessToken = credential.accessToken;
     return {
       profile: toUserProfile(result.user),
-      accessToken: cachedAccessToken,
+      accessToken: token,
     };
+  } catch (err) {
+    throw new Error(formatGoogleAuthError(err));
   } finally {
     isSigningIn = false;
+  }
+}
+
+export async function authorizeGoogleWorkspaceScopes(): Promise<{
+  profile: UserProfile;
+  accessToken: string;
+}> {
+  if (!auth) {
+    throw new Error('Google Workspace authorization is unavailable in this environment.');
+  }
+  try {
+    isSigningIn = true;
+    const result = await signInWithPopup(auth, workspaceGoogleProvider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    const token = credential?.accessToken || '';
+    if (token) {
+      cachedAccessToken = token;
+    }
+    return {
+      profile: toUserProfile(result.user),
+      accessToken: token,
+    };
+  } catch (err) {
+    throw new Error(formatGoogleAuthError(err));
+  } finally {
+    isSigningIn = false;
+  }
+}
+
+export async function signInWithGoogleDrive(
+  requestWorkspaceScopes = false
+): Promise<{
+  profile: UserProfile;
+  accessToken: string;
+}> {
+  if (!requestWorkspaceScopes) {
+    return signInBasicGoogle();
+  }
+  try {
+    return await authorizeGoogleWorkspaceScopes();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // If unverified Workspace scopes blocked consent, fall back cleanly to basic Google account sign-in
+    if (
+      msg.includes('access_denied') ||
+      msg.includes('verification') ||
+      msg.includes('403')
+    ) {
+      return signInBasicGoogle();
+    }
+    throw err;
   }
 }
 
@@ -94,7 +193,9 @@ export function getInMemoryDriveToken(): string | null {
 }
 
 export async function signOutGoogle(): Promise<void> {
-  await auth.signOut();
+  if (auth) {
+    await auth.signOut();
+  }
   cachedAccessToken = null;
 }
 
@@ -539,7 +640,7 @@ export async function fetchWorkspaceContextSummary(
 }
 
 export async function getFirebaseIdToken(): Promise<string | null> {
-  if (!auth.currentUser) return null;
+  if (!auth?.currentUser) return null;
   try {
     return await auth.currentUser.getIdToken();
   } catch {
@@ -561,7 +662,8 @@ export async function checkServerSessionStatus(): Promise<{
     const res = await fetch('/api/auth/session-status', {
       headers: { Authorization: `Bearer ${idToken}` },
     });
-    if (!res.ok) {
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || !contentType.includes('application/json')) {
       return { authenticated: false, isOwner: false, serverKeyAvailable: false };
     }
     return (await res.json()) as {

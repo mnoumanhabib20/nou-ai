@@ -61,9 +61,30 @@ export const SignInLanding: React.FC<SignInLandingProps> = ({
             {authError && (
               <div
                 role="alert"
-                className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 px-4 py-3 text-sm text-rose-800 dark:text-rose-200"
+                className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 px-4 py-3 text-sm text-rose-800 dark:text-rose-200 space-y-2"
               >
-                {authError}
+                <p>{authError}</p>
+                {(authError.includes('403') ||
+                  authError.includes('access_denied') ||
+                  authError.includes('Testing mode')) && (
+                  <div className="flex flex-wrap items-center gap-3 pt-1 text-xs">
+                    <a
+                      href="https://console.cloud.google.com/auth/audience?project=gen-lang-client-0817849236"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-semibold underline hover:text-rose-950 dark:hover:text-white"
+                    >
+                      Open Google Cloud Audience / Test Users
+                    </a>
+                    <button
+                      type="button"
+                      onClick={onContinueAsGuest}
+                      className="rounded-lg bg-zinc-900 dark:bg-zinc-100 px-2.5 py-1 font-medium text-white dark:text-zinc-900 hover:opacity-90"
+                    >
+                      Use Local Workspace Now
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 

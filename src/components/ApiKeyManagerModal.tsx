@@ -293,6 +293,32 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     }
   };
 
+  const handleDeleteBuiltInKey = (provider: ProviderId, providerName: string) => {
+    removeProviderKey(provider);
+    setDraftInputs((prev) => ({ ...prev, [provider]: '' }));
+    setDraftTokens((prev) => ({ ...prev, [provider]: '' }));
+    setTestMessages((prev) => ({
+      ...prev,
+      [provider]: {
+        ok: true,
+        text: `${providerName} key deleted. You can add a new key for this platform anytime.`,
+      },
+    }));
+  };
+
+  const handleDeleteCustomEndpoint = (epId: string, epName: string) => {
+    removeCustomEndpoint(epId);
+    setCustomTestMsgs((prev) => {
+      const next = { ...prev };
+      delete next[epId];
+      return next;
+    });
+    setLinkStatusMsg({
+      ok: true,
+      text: `${epName} key deleted. Enter a new key above to reconnect this platform.`,
+    });
+  };
+
   const movePriority = (fromIdx: number, toIdx: number) => {
     if (toIdx < 0 || toIdx >= priorityOrder.length) return;
     const next = [...priorityOrder];
@@ -635,11 +661,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                           </div>
                           <button
                             type="button"
-                            onClick={() => removeCustomEndpoint(ep.id)}
-                            aria-label={`Remove ${ep.name}`}
-                            className="rounded-md p-1 text-zinc-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:text-rose-600 shrink-0"
+                            onClick={() => handleDeleteCustomEndpoint(ep.id, ep.name)}
+                            aria-label={`Delete ${ep.name} key`}
+                            className="inline-flex items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/60 transition-colors whitespace-nowrap shrink-0"
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
+                            <Trash2 className="h-3 w-3" />
+                            <span>Delete Key</span>
                           </button>
                         </div>
 
@@ -953,11 +980,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                       {saved && (
                         <button
                           type="button"
-                          onClick={() => removeProviderKey(providerId)}
-                          aria-label={`Remove ${cfg.name} key`}
-                          className="rounded-md p-1 text-zinc-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:text-rose-600"
+                          onClick={() => handleDeleteBuiltInKey(providerId, cfg.name)}
+                          aria-label={`Delete ${cfg.name} key`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/60 transition-colors whitespace-nowrap shrink-0"
                         >
-                          <Trash2 className="h-4 w-4" />
+                          <Trash2 className="h-3 w-3" />
+                          <span>Delete Key</span>
                         </button>
                       )}
                     </div>

@@ -1,7 +1,10 @@
 import React, { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
 import rehypeHighlight from 'rehype-highlight';
+import rehypeKatex from 'rehype-katex';
+import 'katex/dist/katex.min.css';
 import { Check, Copy, PanelRightOpen } from 'lucide-react';
 
 interface MarkdownRendererProps {
@@ -118,8 +121,8 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
   return (
     <div className="prose-nou max-w-none text-[15px] leading-7 text-zinc-800 dark:text-zinc-200">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={[rehypeHighlight]}
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[rehypeHighlight, rehypeKatex]}
         components={{
           h1: ({ children }) => (
             <h1 className="mt-5 mb-2.5 text-xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">

@@ -11,13 +11,18 @@ export type EndpointProtocol = 'gemini' | 'openai-compatible' | 'anthropic';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 
+export type ThinkingLevelOption = 'low' | 'medium' | 'high' | 'astra';
+
 export type ToolModeId =
   | 'general'
   | 'create-app'
   | 'create-website'
   | 'analyze-files'
   | 'write-document'
-  | 'spreadsheet';
+  | 'spreadsheet'
+  | 'create-image'
+  | 'create-video'
+  | 'take-quiz';
 
 export type IntegrationId =
   | 'google-drive'
@@ -40,6 +45,46 @@ export interface IntegrationState {
   accountLabel?: string;
   token?: string;
   lastSyncedAt?: number;
+}
+
+export interface CustomInstructionItem {
+  id: string;
+  title: string;
+  text: string;
+  enabled: boolean;
+  createdAt: number;
+}
+
+export interface GroundingSource {
+  title: string;
+  url: string;
+  snippet?: string;
+  imageUrl?: string;
+}
+
+export interface GeneratedMediaItem {
+  id: string;
+  kind: 'image' | 'video';
+  dataUrl: string;
+  mimeType: string;
+  prompt: string;
+  createdAt: number;
+}
+
+export interface QuizQuestion {
+  id: string;
+  question: string;
+  options?: string[];
+  correctIndex?: number;
+  expectedAnswer?: string;
+  keyPoints?: string[];
+  explanation?: string;
+}
+
+export interface QuizPayload {
+  title: string;
+  mode: 'mcq' | 'short';
+  questions: QuizQuestion[];
 }
 
 export interface ModelOption {
@@ -162,8 +207,12 @@ export interface ChatMessage {
   content: string;
   createdAt: number;
   attachments?: Attachment[];
+  generatedMedia?: GeneratedMediaItem[];
+  groundingSources?: GroundingSource[];
+  quizData?: QuizPayload;
   providerUsed?: ProviderId | string;
   modelUsed?: string;
+  thinkingLevelUsed?: ThinkingLevelOption;
   toolModeUsed?: ToolModeId;
   latencyMs?: number;
   failoverNotice?: FailoverNotice;
@@ -209,6 +258,7 @@ export interface ChatSession {
   pinned: boolean;
   presetId: string;
   toolMode: ToolModeId;
+  thinkingLevel: ThinkingLevelOption;
   selectedMode: 'auto' | string;
   generationParams?: GenerationParams;
   messages: ChatMessage[];

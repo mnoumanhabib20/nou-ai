@@ -4,16 +4,20 @@ import {
   AppWindow,
   Archive,
   ArrowUp,
+  Brain,
   Calendar,
   Check,
   CheckSquare,
   ChevronDown,
+  ClipboardCheck,
   Command,
   Copy,
+  Download,
   ExternalLink,
   FileCode,
   FileSpreadsheet,
   FileText,
+  Film,
   FolderGit2,
   GitBranch,
   Globe,
@@ -40,6 +44,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  CORE_STUDY_COLLABORATOR_PROMPT,
   PROVIDERS,
   STARTER_PROMPTS,
   SYSTEM_PROMPT_PRESETS,
@@ -54,17 +59,37 @@ import {
   readGoogleSheet,
   uploadFileToDriveFolder,
 } from '../services/googleDriveService';
-import { streamWithAutoFailover } from '../services/llmRouter';
+import {
+  generateWorkspaceImage,
+  generateWorkspaceVideo,
+  streamWithAutoFailover,
+} from '../services/llmRouter';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
-import type { Attachment, ChatMessage, ProviderId, ToolModeId } from '../types';
+import type {
+  Attachment,
+  ChatMessage,
+  GroundingSource,
+  ProviderId,
+  QuizPayload,
+  ThinkingLevelOption,
+  ToolModeId,
+} from '../types';
 import {
   calculateTokenBudget,
   estimateTokens,
   formatCompactTokens,
 } from '../utils/contextGuard';
 import { formatBytes, parseUploadedFile } from '../utils/fileParser';
+import {
+  buildQuizPromptInstruction,
+  detectQuizIntent,
+  extractRequestedQuestionCount,
+  parseQuizFromContent,
+  stripQuizJsonBlock,
+} from '../utils/quizParser';
 import { ArtifactPanel } from './ArtifactPanel';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { QuizModal } from './QuizModal';
 import { Sidebar } from './Sidebar';
 
 interface ChatWorkspaceProps {
@@ -78,6 +103,12 @@ function getToolIcon(id: ToolModeId) {
       return AppWindow;
     case 'create-website':
       return Globe;
+    case 'create-image':
+      return ImageIcon;
+    case 'create-video':
+      return Film;
+    case 'take-quiz':
+      return ClipboardCheck;
     case 'analyze-files':
       return FileCode;
     case 'spreadsheet':
@@ -87,6 +118,18 @@ function getToolIcon(id: ToolModeId) {
     default:
       return Sparkles;
   }
+}
+
+function isImageGenerationPrompt(text: string): boolean {
+  return /^\s*(?:please\s+)?(?:generate|create|draw|make|design|render)\s+(?:an?\s+)?(?:high[\s-]?res(?:olution)?\s+|realistic\s+|detailed\s+)?(?:image|picture|photo|photograph|illustration|logo|artwork|poster|banner)\b/i.test(
+    text
+  );
+}
+
+function isVideoGenerationPrompt(text: string): boolean {
+  return /^\s*(?:please\s+)?(?:generate|create|make|render)\s+(?:a\s+)?(?:short\s+|ai\s+)?(?:video|clip|animation|reel)\b/i.test(
+    text
+  );
 }
 
 export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
@@ -109,6 +152,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const selectedModelsByProvider = useWorkspaceStore((s) => s.selectedModelsByProvider);
   const driveFolders = useWorkspaceStore((s) => s.driveFolders);
   const integrations = useWorkspaceStore((s) => s.integrations);
+  const customInstructions = useWorkspaceStore((s) => s.customInstructions);
   const workspaceTokenAllowance = useWorkspaceStore((s) => s.workspaceTokenAllowance);
   const workspaceTokensUsed = useWorkspaceStore((s) => s.workspaceTokensUsed);
 
@@ -122,6 +166,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const updateChatDraft = useWorkspaceStore((s) => s.updateChatDraft);
   const updateChatPreset = useWorkspaceStore((s) => s.updateChatPreset);
   const updateChatToolMode = useWorkspaceStore((s) => s.updateChatToolMode);
+  const updateChatThinkingLevel = useWorkspaceStore((s) => s.updateChatThinkingLevel);
   const updateChatMode = useWorkspaceStore((s) => s.updateChatMode);
   const setChatGenerationParams = useWorkspaceStore((s) => s.setChatGenerationParams);
   const forkChatAtMessage = useWorkspaceStore((s) => s.forkChatAtMessage);
@@ -176,6 +221,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [githubPathInput, setGithubPathInput] = useState('README.md');
   const [showGithubRow, setShowGithubRow] = useState(false);
   const [isImportingSource, setIsImportingSource] = useState(false);
+  const [activeQuizModal, setActiveQuizModal] = useState<QuizPayload | null>(null);
+  const [isExportingZip, setIsExportingZip] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -523,6 +570,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     setIsStreaming(false);
   };
 
+  const resolveByokGeminiKey = (): string | undefined => {
+    if (decryptedKeys.gemini) return decryptedKeys.gemini;
+    const customGemini = customList.find(
+      (ep) => ep.protocol === 'gemini' && Boolean(decryptedCustomKeys[ep.id])
+    );
+    return customGemini ? decryptedCustomKeys[customGemini.id] : undefined;
+  };
+
   const runStreamForHistory = async (
     historyForModel: ChatMessage[],
     overridePresetId?: string,
@@ -531,24 +586,162 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     const effectivePreset =
       SYSTEM_PROMPT_PRESETS.find((p) => p.id === (overridePresetId ?? activeChat.presetId)) ??
       activePreset;
+    const effectiveToolId = overrideToolMode ?? activeChat.toolMode ?? 'general';
     const effectiveTool =
-      TOOL_MODES.find((t) => t.id === (overrideToolMode ?? activeChat.toolMode ?? 'general')) ??
-      activeToolMode;
+      TOOL_MODES.find((t) => t.id === effectiveToolId) ?? activeToolMode;
 
-    const systemPromptParts = [effectivePreset.prompt];
+    const lastUserMessage = [...historyForModel]
+      .reverse()
+      .find((m) => m.role === 'user');
+    const lastUserText = lastUserMessage?.content ?? '';
+
+    const assistantId = `msg-${Date.now() + 1}-a`;
+    const startedAt = performance.now();
+
+    // Direct Image Generation Tool / Prompt
+    if (
+      effectiveToolId === 'create-image' ||
+      (effectiveToolId === 'general' && isImageGenerationPrompt(lastUserText))
+    ) {
+      appendMessage(activeChat.id, {
+        id: assistantId,
+        role: 'assistant',
+        content: '',
+        createdAt: Date.now() + 1,
+        toolModeUsed: effectiveToolId,
+      });
+      setIsStreaming(true);
+      try {
+        const res = await generateWorkspaceImage({
+          prompt: lastUserText,
+          byokGeminiKey: resolveByokGeminiKey(),
+        });
+        const latencyMs = Math.round(performance.now() - startedAt);
+        const mediaItems = res.images.map((img, idx) => ({
+          id: `media-img-${Date.now()}-${idx}`,
+          kind: 'image' as const,
+          dataUrl: img.dataUrl,
+          mimeType: img.mimeType,
+          prompt: lastUserText,
+          createdAt: Date.now(),
+        }));
+        updateMessageContent(activeChat.id, assistantId, (prev) => ({
+          ...prev,
+          content: res.text || `Generated image for: "${lastUserText}"`,
+          generatedMedia: mediaItems,
+          groundingSources: res.groundingSources,
+          providerUsed: serverOwnerAuthorized ? 'gemini-server' : 'gemini',
+          modelUsed: res.modelUsed,
+          latencyMs,
+        }));
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : 'Image generation failed.';
+        updateMessageContent(activeChat.id, assistantId, (prev) => ({
+          ...prev,
+          content: `Image generation failed: ${message}`,
+          isError: true,
+        }));
+      } finally {
+        setIsStreaming(false);
+      }
+      return;
+    }
+
+    // Direct Video Generation Tool / Prompt
+    if (
+      effectiveToolId === 'create-video' ||
+      (effectiveToolId === 'general' && isVideoGenerationPrompt(lastUserText))
+    ) {
+      appendMessage(activeChat.id, {
+        id: assistantId,
+        role: 'assistant',
+        content: '',
+        createdAt: Date.now() + 1,
+        toolModeUsed: effectiveToolId,
+      });
+      setIsStreaming(true);
+      try {
+        const res = await generateWorkspaceVideo({
+          prompt: lastUserText,
+          byokGeminiKey: resolveByokGeminiKey(),
+        });
+        const latencyMs = Math.round(performance.now() - startedAt);
+        updateMessageContent(activeChat.id, assistantId, (prev) => ({
+          ...prev,
+          content: res.summary || `Generated video for: "${lastUserText}"`,
+          generatedMedia: [
+            {
+              id: `media-vid-${Date.now()}`,
+              kind: 'video',
+              dataUrl: res.videoDataUrl,
+              mimeType: res.mimeType,
+              prompt: lastUserText,
+              createdAt: Date.now(),
+            },
+          ],
+          providerUsed: serverOwnerAuthorized ? 'gemini-server' : 'gemini',
+          modelUsed: res.modelUsed,
+          latencyMs,
+        }));
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : 'Video generation failed.';
+        updateMessageContent(activeChat.id, assistantId, (prev) => ({
+          ...prev,
+          content: `Video generation failed: ${message}`,
+          isError: true,
+        }));
+      } finally {
+        setIsStreaming(false);
+      }
+      return;
+    }
+
+    const systemPromptParts = [CORE_STUDY_COLLABORATOR_PROMPT];
+    if (effectivePreset.id !== 'general' && effectivePreset.prompt) {
+      systemPromptParts.push(effectivePreset.prompt);
+    }
     if (effectiveTool.systemAddendum) {
       systemPromptParts.push(effectiveTool.systemAddendum);
     }
+
+    // Global Custom Training Instructions from Settings
+    const activeTrainingRules = customInstructions.filter(
+      (item) => item.enabled && item.text.trim().length > 0
+    );
+    if (activeTrainingRules.length > 0) {
+      systemPromptParts.push(
+        `GLOBAL CUSTOM TRAINING INSTRUCTIONS (Always obey):\n${activeTrainingRules
+          .map((item, i) => `${i + 1}. [${item.title}]: ${item.text}`)
+          .join('\n')}`
+      );
+    }
+
     if (activeChat.generationParams?.customSystemInstructions?.trim()) {
       systemPromptParts.push(activeChat.generationParams.customSystemInstructions.trim());
     }
 
-    const assistantId = `msg-${Date.now() + 1}-a`;
+    // Interactive Quiz Detection (MCQ or Short Questions)
+    const explicitQuizMode =
+      effectiveToolId === 'take-quiz'
+        ? /\bshort/i.test(lastUserText)
+          ? 'short'
+          : 'mcq'
+        : detectQuizIntent(lastUserText);
+    if (explicitQuizMode) {
+      const requestedCount = extractRequestedQuestionCount(lastUserText, 10);
+      systemPromptParts.push(buildQuizPromptInstruction(explicitQuizMode, requestedCount));
+    }
+
+    const effectiveThinkingLevel: ThinkingLevelOption =
+      activeChat.thinkingLevel || 'medium';
+
     const placeholderAssistant: ChatMessage = {
       id: assistantId,
       role: 'assistant',
       content: '',
       createdAt: Date.now() + 1,
+      thinkingLevelUsed: effectiveThinkingLevel,
+      toolModeUsed: effectiveToolId,
     };
 
     appendMessage(activeChat.id, placeholderAssistant);
@@ -556,9 +749,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
-    const startedAt = performance.now();
 
     let accumulated = '';
+    let latestGrounding: GroundingSource[] = [];
     try {
       const result = await streamWithAutoFailover({
         messages: historyForModel,
@@ -572,7 +765,16 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         decryptedCustomKeys,
         temperature: activeChat.generationParams?.temperature,
         maxOutputTokens: activeChat.generationParams?.maxOutputTokens,
+        thinkingLevel: effectiveThinkingLevel,
+        enableSearch: !explicitQuizMode,
         signal: controller.signal,
+        onGroundingSources: (sources) => {
+          latestGrounding = sources;
+          updateMessageContent(activeChat.id, assistantId, (prev) => ({
+            ...prev,
+            groundingSources: sources,
+          }));
+        },
         onFailover: (notice) => {
           updateMessageContent(activeChat.id, assistantId, (prev) => ({
             ...prev,
@@ -588,26 +790,42 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             modelUsed: activeModel,
           }));
           const fenceCount = (accumulated.match(/```/g) ?? []).length;
-          if (fenceCount >= 2 && fenceCount % 2 === 0 && chunk.includes('`')) {
+          if (
+            fenceCount >= 2 &&
+            fenceCount % 2 === 0 &&
+            chunk.includes('`') &&
+            !explicitQuizMode &&
+            !accumulated.includes('"interactive_quiz"')
+          ) {
             syncArtifactsFromMessage(activeChat.id, assistantId, accumulated);
           }
         },
       });
 
       const latencyMs = Math.round(performance.now() - startedAt);
+      const finalText = result.fullText || accumulated;
       const inputTokens = historyForModel.reduce(
         (sum, m) => sum + estimateTokens(m.content),
         0
       );
-      const outputTokens = estimateTokens(result.fullText || accumulated);
+      const outputTokens = estimateTokens(finalText);
 
       recordProviderTokenUsage(result.providerUsed, inputTokens + outputTokens);
 
+      const parsedQuiz = parseQuizFromContent(finalText);
+      const finalSources =
+        result.groundingSources && result.groundingSources.length > 0
+          ? result.groundingSources
+          : latestGrounding;
+
       updateMessageContent(activeChat.id, assistantId, (prev) => ({
         ...prev,
-        content: result.fullText || accumulated,
+        content: finalText,
         providerUsed: result.providerUsed,
         modelUsed: result.modelUsed,
+        thinkingLevelUsed: effectiveThinkingLevel,
+        groundingSources: finalSources.length > 0 ? finalSources : prev.groundingSources,
+        quizData: parsedQuiz ?? prev.quizData,
         latencyMs,
         failoverNotice: result.failoverNotice ?? prev.failoverNotice,
         tokenUsage: {
@@ -617,11 +835,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         },
       }));
 
-      syncArtifactsFromMessage(
-        activeChat.id,
-        assistantId,
-        result.fullText || accumulated
-      );
+      if (parsedQuiz) {
+        setActiveQuizModal(parsedQuiz);
+      }
+
+      const artifactScanSource = parsedQuiz ? stripQuizJsonBlock(finalText) : finalText;
+      if (artifactScanSource) {
+        syncArtifactsFromMessage(activeChat.id, assistantId, artifactScanSource);
+      }
 
       // Auto-backup chat history to Google Drive if signed in
       const token = getInMemoryDriveToken();
@@ -745,11 +966,22 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   };
 
   const handleExportZipBundle = async () => {
-    const versions = chatArtifacts.map(
-      (a) => a.versions[a.versions.length - 1]
-    );
-    const bundle = await exportWorkspaceBundleZip(activeChat, versions);
-    downloadBlob(bundle.blob, bundle.filename);
+    if (isExportingZip) return;
+    setIsExportingZip(true);
+    setUploadError(null);
+    try {
+      const versions = chatArtifacts.map(
+        (a) => a.versions[a.versions.length - 1]
+      );
+      const bundle = await exportWorkspaceBundleZip(activeChat, versions);
+      downloadBlob(bundle.blob, bundle.filename);
+    } catch (err: unknown) {
+      setUploadError(
+        err instanceof Error ? err.message : 'Unable to export ZIP bundle.'
+      );
+    } finally {
+      setIsExportingZip(false);
+    }
   };
 
   const ActiveToolIcon = getToolIcon(activeToolMode.id);
@@ -888,13 +1120,18 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               {activeChat.messages.length > 0 && (
                 <button
                   type="button"
-                  onClick={handleExportZipBundle}
-                  aria-label="Export chat and artifacts as ZIP"
-                  title="Export chat & artifacts (.zip)"
-                  className="hidden sm:inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 whitespace-nowrap shrink-0"
+                  disabled={isExportingZip}
+                  onClick={() => void handleExportZipBundle()}
+                  aria-label="Export full chat PDF and organized artifacts as ZIP"
+                  title="Download Full Chat PDF + Organized Subfolders (.zip)"
+                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
-                  <Archive className="h-3.5 w-3.5" />
-                  <span>ZIP</span>
+                  {isExportingZip ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Archive className="h-3.5 w-3.5" />
+                  )}
+                  <span>{isExportingZip ? 'Exporting...' : 'ZIP'}</span>
                 </button>
               )}
 
@@ -1066,14 +1303,115 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                           ) : msg.content ? (
                             <div className="font-editorial">
                               <MarkdownRenderer
-                                content={msg.content}
+                                content={
+                                  msg.quizData
+                                    ? stripQuizJsonBlock(msg.content) ||
+                                      `**${msg.quizData.title}** — ${msg.quizData.questions.length} interactive questions ready below.`
+                                    : msg.content
+                                }
                                 onOpenArtifactByCode={handleOpenArtifactByCode}
                               />
                             </div>
                           ) : (
                             <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400 py-2">
                               <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600 dark:text-blue-400" />
-                              <span>Streaming response...</span>
+                              <span>
+                                {msg.toolModeUsed === 'create-image'
+                                  ? 'Generating image...'
+                                  : msg.toolModeUsed === 'create-video'
+                                  ? 'Generating video clip...'
+                                  : 'Streaming response...'}
+                              </span>
+                            </div>
+                          )}
+
+                          {/* Generated Media (Images / Videos) */}
+                          {msg.generatedMedia && msg.generatedMedia.length > 0 && (
+                            <div className="grid gap-3 pt-1 sm:grid-cols-2">
+                              {msg.generatedMedia.map((media, idx) => (
+                                <div
+                                  key={media.id}
+                                  className="overflow-hidden rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#161619]"
+                                >
+                                  {media.kind === 'image' ? (
+                                    <img
+                                      src={media.dataUrl}
+                                      alt={media.prompt || `Generated image ${idx + 1}`}
+                                      className="max-h-80 w-full object-contain bg-zinc-950/5 dark:bg-black/40"
+                                    />
+                                  ) : (
+                                    <video
+                                      src={media.dataUrl}
+                                      controls
+                                      playsInline
+                                      className="max-h-80 w-full bg-black"
+                                    />
+                                  )}
+                                  <div className="flex items-center justify-between gap-2 border-t border-zinc-200 dark:border-zinc-800 px-3 py-2 text-xs">
+                                    <span className="truncate text-zinc-500 dark:text-zinc-400">
+                                      {media.kind === 'image' ? 'AI Image' : 'AI Video'}
+                                    </span>
+                                    <a
+                                      href={media.dataUrl}
+                                      download={`nou-ai-${media.kind}-${idx + 1}.${
+                                        media.mimeType.includes('mp4')
+                                          ? 'mp4'
+                                          : media.mimeType.includes('webm')
+                                          ? 'webm'
+                                          : media.mimeType.includes('jpeg')
+                                          ? 'jpg'
+                                          : 'png'
+                                      }`}
+                                      className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40"
+                                    >
+                                      <Download className="h-3 w-3" />
+                                      <span>Download</span>
+                                    </a>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* Interactive Quiz Launcher Card */}
+                          {msg.quizData && (
+                            <div className="pt-1">
+                              <button
+                                type="button"
+                                onClick={() => setActiveQuizModal(msg.quizData!)}
+                                className="inline-flex items-center gap-2.5 rounded-xl border border-blue-600/40 bg-blue-50/80 dark:bg-blue-950/30 px-4 py-2.5 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-950/60 transition-colors"
+                              >
+                                <ClipboardCheck className="h-4 w-4 shrink-0" />
+                                <span>
+                                  Open Interactive{' '}
+                                  {msg.quizData.mode === 'short' ? 'Short-Answer Test' : 'MCQ Quiz'}{' '}
+                                  ({msg.quizData.questions.length} Questions)
+                                </span>
+                              </button>
+                            </div>
+                          )}
+
+                          {/* Google Search Grounded Reference Links */}
+                          {msg.groundingSources && msg.groundingSources.length > 0 && (
+                            <div className="space-y-1.5 pt-1">
+                              <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                                Verified References
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {msg.groundingSources.map((src, sIdx) => (
+                                  <a
+                                    key={`${src.url}-${sIdx}`}
+                                    href={src.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex max-w-[260px] items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#161619] px-2.5 py-1 text-[11px] text-zinc-700 dark:text-zinc-300 hover:border-blue-500/60 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                                  >
+                                    <Globe className="h-3 w-3 shrink-0 text-blue-500" />
+                                    <span className="truncate">{src.title || src.url}</span>
+                                    <ExternalLink className="h-2.5 w-2.5 shrink-0 opacity-60" />
+                                  </a>
+                                ))}
+                              </div>
                             </div>
                           )}
 
@@ -1649,6 +1987,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       ? 'Describe the interactive app you want Nou AI to build...'
                       : activeToolMode.id === 'create-website'
                       ? 'Describe the website layout, brand, and sections to design...'
+                      : activeToolMode.id === 'create-image'
+                      ? 'Describe the image you want to generate...'
+                      : activeToolMode.id === 'create-video'
+                      ? 'Describe the video scene, motion, and style to generate...'
+                      : activeToolMode.id === 'take-quiz'
+                      ? 'Topic for MCQs or short questions (default 10, or specify e.g. 5 or 20)...'
                       : 'Ask Nou AI anything, attach files (+), or pick a tool...'
                   }
                   className="max-h-40 min-h-[44px] w-full resize-none bg-transparent py-1 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
@@ -1731,7 +2075,32 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {/* Thinking Level Dropdown directly on Input Bar */}
+                    <div className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 pl-2 pr-1 h-8">
+                      <Brain className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                      <label htmlFor="thinking-level-select" className="sr-only">
+                        Model thinking level
+                      </label>
+                      <select
+                        id="thinking-level-select"
+                        aria-label="Model thinking level"
+                        value={activeChat.thinkingLevel || 'medium'}
+                        onChange={(e) =>
+                          updateChatThinkingLevel(
+                            activeChat.id,
+                            e.target.value as ThinkingLevelOption
+                          )
+                        }
+                        className="bg-transparent pr-1 text-xs font-medium text-zinc-800 dark:text-zinc-200 focus:outline-none"
+                      >
+                        <option value="low">Low</option>
+                        <option value="medium">Medium</option>
+                        <option value="high">High</option>
+                        <option value="astra">Astra Mode</option>
+                      </select>
+                    </div>
+
                     {/* Model Selector directly on the Input Bar */}
                     <label htmlFor="model-mode-select" className="sr-only">
                       Model or Auto-Fallback Selector
@@ -1740,7 +2109,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       id="model-mode-select"
                       value={activeChat.selectedMode}
                       onChange={(e) => updateChatMode(activeChat.id, e.target.value)}
-                      className="h-8 max-w-[190px] sm:max-w-[230px] rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      className="h-8 max-w-[175px] sm:max-w-[220px] rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-2 focus:ring-blue-600"
                     >
                       {availableModelChoices.map((choice) => (
                         <option key={choice.value} value={choice.value}>
@@ -1928,6 +2297,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           </div>
         </div>
       )}
+
+      {/* Interactive MCQ / Short-Answer Quiz Modal */}
+      <QuizModal quiz={activeQuizModal} onClose={() => setActiveQuizModal(null)} />
 
       {/* Drag-and-drop full-screen overlay */}
       {isDragging && (
