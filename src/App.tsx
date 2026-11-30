@@ -15,6 +15,7 @@ import {
 } from './services/googleDriveService';
 import { useWorkspaceStore } from './store/useWorkspaceStore';
 import type { UserProfile } from './types';
+import { formatToolConnectionError } from './utils/toolErrorHelpers';
 
 export default function App() {
   const hasEnteredWorkspace = useWorkspaceStore((s) => s.hasEnteredWorkspace);
@@ -56,7 +57,7 @@ export default function App() {
       setDriveFiles(files);
       return folders;
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Drive setup failed';
+      const msg = formatToolConnectionError('Google Drive', err);
       setDriveSyncStatus('error', msg);
       return undefined;
     }
@@ -147,10 +148,7 @@ export default function App() {
         setAuthenticatedUser(profile, folders);
       }
     } catch (err: unknown) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Google Workspace authorization could not be completed.';
+      const msg = formatToolConnectionError('Google Workspace', err);
       setDriveSyncStatus('error', msg);
       setAuthError(msg);
     }

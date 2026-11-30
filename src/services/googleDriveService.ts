@@ -9,6 +9,7 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { DriveFolderMap, DriveSyncedFile, UserProfile, ChatSession } from '../types';
 import { formatDriveFileName } from '../utils/contextGuard';
+import { formatToolConnectionError } from '../utils/toolErrorHelpers';
 
 export const DRIVE_SCOPES = [
   'https://www.googleapis.com/auth/drive.file',
@@ -199,7 +200,12 @@ export async function signOutGoogle(): Promise<void> {
   cachedAccessToken = null;
 }
 
-async function googleApiFetch(url: string, accessToken: string, init?: RequestInit) {
+async function googleApiFetch(
+  url: string,
+  accessToken: string,
+  init?: RequestInit,
+  toolName = 'Google Workspace'
+) {
   const res = await fetch(url, {
     ...init,
     headers: {
@@ -209,7 +215,7 @@ async function googleApiFetch(url: string, accessToken: string, init?: RequestIn
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => res.statusText);
-    throw new Error(`Google Workspace API error (${res.status}): ${errText}`);
+    throw new Error(formatToolConnectionError(toolName, errText, res.status));
   }
   return res;
 }
@@ -232,7 +238,9 @@ async function findOrCreateFolder(
   const query = encodeURIComponent(qParts.join(' and '));
   const listRes = await googleApiFetch(
     `https://www.googleapis.com/drive/v3/files?q=${query}&fields=files(id,name)&spaces=drive`,
-    accessToken
+    accessToken,
+    undefined,
+    'Google Drive'
   );
   const data = (await listRes.json()) as { files?: Array<{ id: string; name: string }> };
   if (data.files && data.files.length > 0) {
@@ -250,7 +258,8 @@ async function findOrCreateFolder(
         mimeType: 'application/vnd.google-apps.folder',
         ...(parentId ? { parents: [parentId] } : {}),
       }),
-    }
+    },
+    'Google Drive'
   );
   const created = (await createRes.json()) as { id: string };
   return created.id;
@@ -307,10 +316,15 @@ export async function uploadFileToDriveFolder(params: {
     ? `https://www.googleapis.com/upload/drive/v3/files/${params.existingFileId}?uploadType=multipart&fields=id,name,webViewLink`
     : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink';
 
-  const res = await googleApiFetch(uploadUrl, params.accessToken, {
-    method: params.existingFileId ? 'PATCH' : 'POST',
-    body: form,
-  });
+  const res = await googleApiFetch(
+    uploadUrl,
+    params.accessToken,
+    {
+      method: params.existingFileId ? 'PATCH' : 'POST',
+      body: form,
+    },
+    'Google Drive'
+  );
 
   const file = (await res.json()) as { id: string; name: string; webViewLink?: string };
   return {
@@ -367,7 +381,9 @@ export async function listDriveWorkspaceFiles(
       const q = encodeURIComponent(`'${entry.id}' in parents and trashed = false`);
       const res = await googleApiFetch(
         `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=createdTime desc&pageSize=25&fields=files(id,name,mimeType,webViewLink,createdTime,size)`,
-        accessToken
+        accessToken,
+        undefined,
+        'Google Drive'
       );
       const data = (await res.json()) as {
         files?: Array<{
@@ -397,9 +413,12 @@ export async function deleteDriveFile(
   accessToken: string,
   fileId: string
 ): Promise<void> {
-  await googleApiFetch(`https://www.googleapis.com/drive/v3/files/${fileId}`, accessToken, {
-    method: 'DELETE',
-  });
+  await googleApiFetch(
+    `https://www.googleapis.com/drive/v3/files/${fileId}`,
+    accessToken,
+    { method: 'DELETE' },
+    'Google Drive'
+  );
 }
 
 /**
@@ -420,7 +439,8 @@ export async function createGoogleSheetFromTable(params: {
       body: JSON.stringify({
         properties: { title: params.title },
       }),
-    }
+    },
+    'Google Sheets'
   );
   const created = (await createRes.json()) as {
     spreadsheetId: string;
@@ -440,7 +460,8 @@ export async function createGoogleSheetFromTable(params: {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ values }),
-    }
+    },
+    'Google Sheets'
   );
 
   return {
@@ -463,7 +484,9 @@ export async function readGoogleSheet(
 
   const metaRes = await googleApiFetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=properties.title,sheets.properties.title`,
-    accessToken
+    accessToken,
+    undefined,
+    'Google Sheets'
   );
   const meta = (await metaRes.json()) as {
     properties?: { title?: string };
@@ -474,7 +497,9 @@ export async function readGoogleSheet(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
       sheetTitle
     )}`,
-    accessToken
+    accessToken,
+    undefined,
+    'Google Sheets'
   );
   const valData = (await valuesRes.json()) as { values?: string[][] };
   const allRows = valData.values ?? [];
@@ -507,7 +532,8 @@ export async function createGoogleDocFromContent(params: {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: params.title }),
-    }
+    },
+    'Google Docs'
   );
   const doc = (await createRes.json()) as { documentId: string };
 
@@ -528,7 +554,8 @@ export async function createGoogleDocFromContent(params: {
             },
           ],
         }),
-      }
+      },
+      'Google Docs'
     );
   }
 
@@ -550,7 +577,9 @@ export async function readGoogleDoc(
 
   const res = await googleApiFetch(
     `https://docs.googleapis.com/v1/documents/${documentId}`,
-    accessToken
+    accessToken,
+    undefined,
+    'Google Docs'
   );
   const data = (await res.json()) as {
     title?: string;
@@ -584,14 +613,18 @@ export async function fetchWorkspaceContextSummary(
   if (kind === 'gmail') {
     const res = await googleApiFetch(
       'https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=5',
-      accessToken
+      accessToken,
+      undefined,
+      'Gmail'
     );
     const list = (await res.json()) as { messages?: Array<{ id: string }> };
     const details = await Promise.all(
       (list.messages ?? []).slice(0, 5).map(async (m) => {
         const msgRes = await googleApiFetch(
           `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=Subject&metadataHeaders=From`,
-          accessToken
+          accessToken,
+          undefined,
+          'Gmail'
         );
         const msg = (await msgRes.json()) as {
           snippet?: string;
@@ -612,7 +645,9 @@ export async function fetchWorkspaceContextSummary(
       `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(
         nowIso
       )}&maxResults=8&singleEvents=true&orderBy=startTime`,
-      accessToken
+      accessToken,
+      undefined,
+      'Google Calendar'
     );
     const data = (await res.json()) as {
       items?: Array<{
@@ -628,7 +663,9 @@ export async function fetchWorkspaceContextSummary(
 
   const res = await googleApiFetch(
     'https://tasks.googleapis.com/tasks/v1/lists/@default/tasks?maxResults=10',
-    accessToken
+    accessToken,
+    undefined,
+    'Google Tasks'
   );
   const data = (await res.json()) as {
     items?: Array<{ title?: string; status?: string }>;
@@ -690,7 +727,9 @@ export async function saveAccountKeyringToDrive(params: {
   );
   const listRes = await googleApiFetch(
     `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)`,
-    params.accessToken
+    params.accessToken,
+    undefined,
+    'Google Drive'
   );
   const existing = (await listRes.json()) as { files?: Array<{ id: string }> };
   const existingFileId = existing.files?.[0]?.id;
@@ -730,10 +769,15 @@ export async function saveAccountKeyringToDrive(params: {
     ? `https://www.googleapis.com/upload/drive/v3/files/${existingFileId}?uploadType=multipart&fields=id`
     : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id';
 
-  await googleApiFetch(uploadUrl, params.accessToken, {
-    method: existingFileId ? 'PATCH' : 'POST',
-    body: form,
-  });
+  await googleApiFetch(
+    uploadUrl,
+    params.accessToken,
+    {
+      method: existingFileId ? 'PATCH' : 'POST',
+      body: form,
+    },
+    'Google Drive'
+  );
 }
 
 export async function loadAccountKeyringFromDrive<T>(params: {
@@ -745,7 +789,9 @@ export async function loadAccountKeyringFromDrive<T>(params: {
   );
   const listRes = await googleApiFetch(
     `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)`,
-    params.accessToken
+    params.accessToken,
+    undefined,
+    'Google Drive'
   );
   const existing = (await listRes.json()) as { files?: Array<{ id: string }> };
   const fileId = existing.files?.[0]?.id;
@@ -753,7 +799,9 @@ export async function loadAccountKeyringFromDrive<T>(params: {
 
   const dlRes = await googleApiFetch(
     `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`,
-    params.accessToken
+    params.accessToken,
+    undefined,
+    'Google Drive'
   );
   const parsed = (await dlRes.json()) as { data?: T };
   return parsed.data ?? null;

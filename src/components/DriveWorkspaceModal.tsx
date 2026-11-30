@@ -18,6 +18,7 @@ import {
 } from '../services/googleDriveService';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import type { DriveSyncedFile } from '../types';
+import { formatToolConnectionError } from '../utils/toolErrorHelpers';
 
 interface DriveWorkspaceModalProps {
   isOpen: boolean;
@@ -58,7 +59,7 @@ export const DriveWorkspaceModal: React.FC<DriveWorkspaceModalProps> = ({
       const files = await listDriveWorkspaceFiles(token, driveFolders);
       setDriveFiles(files);
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to load Drive files');
+      setErrorMsg(formatToolConnectionError('Google Drive', err));
     } finally {
       setIsLoadingFiles(false);
     }
@@ -88,7 +89,7 @@ export const DriveWorkspaceModal: React.FC<DriveWorkspaceModalProps> = ({
       setDriveSyncStatus('synced');
       await refreshFiles();
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Backup failed';
+      const msg = formatToolConnectionError('Google Drive', err);
       setErrorMsg(msg);
       setDriveSyncStatus('error', msg);
     } finally {
@@ -105,7 +106,7 @@ export const DriveWorkspaceModal: React.FC<DriveWorkspaceModalProps> = ({
       setDriveFiles(driveFiles.filter((f) => f.id !== pendingDelete.id));
       setPendingDelete(null);
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete Drive file');
+      setErrorMsg(formatToolConnectionError('Google Drive', err));
     } finally {
       setIsDeleting(false);
     }
@@ -151,7 +152,7 @@ export const DriveWorkspaceModal: React.FC<DriveWorkspaceModalProps> = ({
           {!tokenAvailable || user?.isGuest ? (
             <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 p-6 text-center space-y-3">
               <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                Connect your Google account to enable automated Drive folders
+                Google Drive not connected
               </p>
               <p className="text-xs text-zinc-500 dark:text-zinc-400 max-w-md mx-auto">
                 Upon sign-in, Nou AI creates <span className="font-mono">AI_Workspace_App</span>{' '}

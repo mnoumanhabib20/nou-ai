@@ -33,6 +33,7 @@ import {
   uploadFileToDriveFolder,
 } from '../services/googleDriveService';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
+import { formatToolConnectionError } from '../utils/toolErrorHelpers';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
 interface ArtifactPanelProps {
@@ -62,6 +63,7 @@ export const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
   const [driveStatusMsg, setDriveStatusMsg] = useState<string | null>(null);
 
   const driveFolders = useWorkspaceStore((s) => s.driveFolders);
+  const integrations = useWorkspaceStore((s) => s.integrations);
   const markArtifactSyncedToDrive = useWorkspaceStore((s) => s.markArtifactSyncedToDrive);
   const setDriveSyncStatus = useWorkspaceStore((s) => s.setDriveSyncStatus);
 
@@ -103,8 +105,9 @@ export const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
 
   const handleSaveToDrive = async (format: ExportFormat = 'source') => {
     const token = getInMemoryDriveToken();
-    if (!token || !driveFolders) {
-      setDriveStatusMsg('Sign in with Google to save artifacts to Drive.');
+    if (!token || !driveFolders || integrations['google-drive']?.enabled === false) {
+      setGoogleExportLink(null);
+      setDriveStatusMsg('Google Drive not connected');
       return;
     }
 
@@ -132,7 +135,8 @@ export const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
       );
       setDriveSyncStatus('synced');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Drive upload failed';
+      const msg = formatToolConnectionError('Google Drive', err);
+      setGoogleExportLink(null);
       setDriveStatusMsg(msg);
       setDriveSyncStatus('error', msg);
     } finally {
@@ -143,8 +147,9 @@ export const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
   const handleExportToGoogleSheets = async () => {
     if (!versionData.tableData) return;
     const token = getInMemoryDriveToken();
-    if (!token) {
-      setDriveStatusMsg('Sign in with Google to export directly to Google Sheets.');
+    if (!token || integrations['google-sheets']?.enabled === false) {
+      setGoogleExportLink(null);
+      setDriveStatusMsg('Google Sheets not connected');
       return;
     }
     setIsExportingGoogle('sheets');
@@ -158,7 +163,8 @@ export const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
       });
       setGoogleExportLink({ label: 'Open in Google Sheets', url: res.spreadsheetUrl });
     } catch (err: unknown) {
-      setDriveStatusMsg(err instanceof Error ? err.message : 'Google Sheets export failed');
+      setGoogleExportLink(null);
+      setDriveStatusMsg(formatToolConnectionError('Google Sheets', err));
     } finally {
       setIsExportingGoogle(null);
     }
@@ -166,8 +172,9 @@ export const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
 
   const handleExportToGoogleDocs = async () => {
     const token = getInMemoryDriveToken();
-    if (!token) {
-      setDriveStatusMsg('Sign in with Google to export directly to Google Docs.');
+    if (!token || integrations['google-docs']?.enabled === false) {
+      setGoogleExportLink(null);
+      setDriveStatusMsg('Google Docs not connected');
       return;
     }
     setIsExportingGoogle('docs');
@@ -180,7 +187,8 @@ export const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
       });
       setGoogleExportLink({ label: 'Open in Google Docs', url: res.documentUrl });
     } catch (err: unknown) {
-      setDriveStatusMsg(err instanceof Error ? err.message : 'Google Docs export failed');
+      setGoogleExportLink(null);
+      setDriveStatusMsg(formatToolConnectionError('Google Docs', err));
     } finally {
       setIsExportingGoogle(null);
     }

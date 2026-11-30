@@ -50,7 +50,11 @@ import {
   SYSTEM_PROMPT_PRESETS,
   TOOL_MODES,
 } from '../constants/providers';
-import { downloadBlob, exportWorkspaceBundleZip } from '../services/fileGenerator';
+import {
+  downloadBlob,
+  exportWorkspaceBundleZip,
+  type QuizResultSnapshot,
+} from '../services/fileGenerator';
 import {
   backupChatHistoryToDrive,
   fetchWorkspaceContextSummary,
@@ -88,6 +92,7 @@ import {
   stripQuizJsonBlock,
 } from '../utils/quizParser';
 import { detectAutoToolMode, shouldEnableWebSearch } from '../utils/toolRouter';
+import { formatToolConnectionError } from '../utils/toolErrorHelpers';
 import { ArtifactPanel } from './ArtifactPanel';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { QuizPanel } from './QuizPanel';
@@ -218,6 +223,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
   const [isExportingZip, setIsExportingZip] = useState(false);
+  const [quizResultsByTitle, setQuizResultsByTitle] = useState<
+    Record<string, QuizResultSnapshot>
+  >({});
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -252,6 +260,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
   useEffect(() => {
     setActiveRightQuiz(null);
+    setQuizResultsByTitle({});
   }, [activeChat.id]);
 
   useEffect(() => {
@@ -467,19 +476,24 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   };
 
   const handleImportGoogleWorkspaceDocOrSheet = async () => {
-    const raw = googleUrlInput.trim();
-    if (!raw || !showGoogleImportRow) return;
+    if (!showGoogleImportRow) return;
+    const isSheet = showGoogleImportRow === 'sheet';
+    const toolLabel = isSheet ? 'Google Sheets' : 'Google Docs';
+    const intId = isSheet ? 'google-sheets' : 'google-docs';
     const token = getInMemoryDriveToken();
-    if (!token) {
+    if (!token || integrations[intId]?.enabled === false) {
+      setShowGoogleImportRow(null);
       setActivePopover(null);
-      await onGoogleSignIn();
+      setUploadError(`${toolLabel} not connected`);
       return;
     }
+    const raw = googleUrlInput.trim();
+    if (!raw) return;
 
     setIsImportingSource(true);
     setUploadError(null);
     try {
-      if (showGoogleImportRow === 'sheet') {
+      if (isSheet) {
         const sheet = await readGoogleSheet(token, raw);
         const att: Attachment = {
           id: `att-gsheet-${Date.now()}`,
@@ -506,19 +520,29 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       setShowGoogleImportRow(null);
       setActivePopover(null);
     } catch (err: unknown) {
-      setUploadError(
-        err instanceof Error ? err.message : 'Unable to read Google Doc/Sheet. Verify access.'
-      );
+      setUploadError(formatToolConnectionError(toolLabel, err));
     } finally {
       setIsImportingSource(false);
     }
   };
 
   const handlePullWorkspaceSummary = async (kind: 'gmail' | 'calendar' | 'tasks') => {
+    const toolNameMap = {
+      gmail: 'Gmail',
+      calendar: 'Google Calendar',
+      tasks: 'Google Tasks',
+    } as const;
+    const integrationIdMap = {
+      gmail: 'gmail',
+      calendar: 'google-calendar',
+      tasks: 'google-tasks',
+    } as const;
+    const toolLabel = toolNameMap[kind];
+    const intId = integrationIdMap[kind];
     const token = getInMemoryDriveToken();
-    if (!token) {
+    if (!token || integrations[intId]?.enabled === false) {
       setActivePopover(null);
-      await onGoogleSignIn();
+      setUploadError(`${toolLabel} not connected`);
       return;
     }
     setIsImportingSource(true);
@@ -543,22 +567,27 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       ]);
       setActivePopover(null);
     } catch (err: unknown) {
-      setUploadError(
-        err instanceof Error ? err.message : `Unable to fetch ${kind} data.`
-      );
+      setUploadError(formatToolConnectionError(toolLabel, err));
     } finally {
       setIsImportingSource(false);
     }
   };
 
   const handleImportGithubFile = async () => {
+    const ghState = integrations.github;
+    if (!ghState?.connected || ghState.enabled === false) {
+      setShowGithubRow(false);
+      setActivePopover(null);
+      setUploadError('GitHub not connected');
+      return;
+    }
     const repo = githubRepoInput.trim();
     const path = githubPathInput.trim() || 'README.md';
     if (!repo.includes('/')) {
       setUploadError('Enter repository as owner/repo (e.g. vercel/next.js).');
       return;
     }
-    const ghToken = integrations.github?.token;
+    const ghToken = ghState.token;
     setIsImportingSource(true);
     setUploadError(null);
     try {
@@ -572,7 +601,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         }
       );
       if (!res.ok) {
-        throw new Error(`GitHub returned HTTP ${res.status}. Check repo/path or connect token in Settings.`);
+        const errText = await res.text().catch(() => '');
+        throw new Error(formatToolConnectionError('GitHub', errText, res.status));
       }
       const text = await res.text();
       setPendingAttachments((prev) => [
@@ -589,7 +619,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       setShowGithubRow(false);
       setActivePopover(null);
     } catch (err: unknown) {
-      setUploadError(err instanceof Error ? err.message : 'GitHub import failed.');
+      setUploadError(formatToolConnectionError('GitHub', err));
     } finally {
       setIsImportingSource(false);
     }
@@ -1085,10 +1115,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     setIsExportingZip(true);
     setUploadError(null);
     try {
-      const versions = chatArtifacts.map(
-        (a) => a.versions[a.versions.length - 1]
-      );
-      const bundle = await exportWorkspaceBundleZip(activeChat, versions);
+      const versions = chatArtifacts
+        .map((a) => a.versions[a.versions.length - 1])
+        .filter((v): v is NonNullable<typeof v> => Boolean(v));
+      const bundle = await exportWorkspaceBundleZip(activeChat, versions, quizResultsByTitle);
       downloadBlob(bundle.blob, bundle.filename);
     } catch (err: unknown) {
       setUploadError(
@@ -2376,6 +2406,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 {rightPanelFocus === 'quiz' && activeRightQuiz ? (
                   <QuizPanel
                     quiz={activeRightQuiz}
+                    onResultsChange={(title, snapshot) =>
+                      setQuizResultsByTitle((prev) => ({ ...prev, [title]: snapshot }))
+                    }
                     onClose={() => {
                       setActiveRightQuiz(null);
                       if (activeArtifact) setRightPanelFocus('artifact');
@@ -2393,6 +2426,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 ) : activeRightQuiz ? (
                   <QuizPanel
                     quiz={activeRightQuiz}
+                    onResultsChange={(title, snapshot) =>
+                      setQuizResultsByTitle((prev) => ({ ...prev, [title]: snapshot }))
+                    }
                     onClose={() => setActiveRightQuiz(null)}
                   />
                 ) : null}

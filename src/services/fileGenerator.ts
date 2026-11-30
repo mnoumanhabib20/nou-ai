@@ -6,6 +6,7 @@ import type { ArtifactVersion, ChatSession } from '../types';
 import { parseCsvToTable, parseMarkdownTables } from '../utils/artifactDetector';
 import { sanitizeFilenamePart } from '../utils/contextGuard';
 import { getMaterialSubfolder } from '../utils/exportOrganizer';
+import { stripQuizJsonBlock } from '../utils/quizParser';
 
 export type ExportFormat = 'xlsx' | 'docx' | 'pdf' | 'pptx' | 'csv' | 'json' | 'html' | 'source';
 
@@ -414,9 +415,11 @@ export function generateFullChatPdfBlob(chat: ChatSession): GeneratedFileBlob {
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(10);
     doc.setTextColor(39, 39, 42);
-    const cleaned = (msg.content || '')
-      .replace(/```quiz-json[\s\S]*?```/gi, '[Interactive Quiz Included]')
-      .replace(/\*\*/g, '');
+    const strippedQuizText = msg.quizData
+      ? stripQuizJsonBlock(msg.content || '') ||
+        `[Interactive Quiz: ${msg.quizData.title} — ${msg.quizData.questions.length} questions]`
+      : (msg.content || '').replace(/```quiz-json[\s\S]*?```/gi, '[Interactive Quiz Included]');
+    const cleaned = strippedQuizText.replace(/\*\*/g, '');
     const rawLines = cleaned.split(/\r?\n/);
 
     for (const rawLine of rawLines) {
@@ -426,6 +429,33 @@ export function generateFullChatPdfBlob(chat: ChatSession): GeneratedFileBlob {
         y = ensureSpace(14, y);
         doc.text(seg, margin + 8, y);
         y += 13.5;
+      }
+    }
+
+    if (msg.quizData && msg.quizData.questions.length > 0) {
+      y = ensureSpace(24, y);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9);
+      doc.setTextColor(29, 78, 216);
+      doc.text(
+        `Quiz: ${msg.quizData.title} (${msg.quizData.questions.length} ${
+          msg.quizData.mode === 'short' ? 'Short Questions' : 'MCQs'
+        })`,
+        margin + 8,
+        y + 4
+      );
+      y += 16;
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8.5);
+      doc.setTextColor(63, 63, 70);
+      for (let qIdx = 0; qIdx < msg.quizData.questions.length; qIdx++) {
+        const q = msg.quizData.questions[qIdx];
+        const qLines = doc.splitTextToSize(`${qIdx + 1}. ${q.question}`, maxWidth - 16) as string[];
+        for (const ql of qLines) {
+          y = ensureSpace(12, y);
+          doc.text(ql, margin + 12, y);
+          y += 12;
+        }
       }
     }
 
@@ -468,10 +498,9 @@ export function generateFullChatPdfBlob(chat: ChatSession): GeneratedFileBlob {
     y += 14;
   }
 
-  const cleanTitle = sanitizeFilenamePart(chat.title, 'Nou_AI_Chat');
   return {
     blob: doc.output('blob'),
-    filename: `${cleanTitle}_Full_Chat.pdf`,
+    filename: 'Chat_Transcript.pdf',
     mimeType: 'application/pdf',
     extension: 'pdf',
   };
@@ -563,33 +592,46 @@ export function downloadBlob(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+export interface QuizResultSnapshot {
+  scorePercent: number;
+  correctCount: number;
+  total: number;
+  answers: Record<number, unknown>;
+}
+
 /**
  * Bundles:
- *   1) Root PDF file: `Full_Chat_Transcript.pdf` (complete printable transcript of the chat)
- *   2) `Generated_Materials/` folder strictly organized by file type:
- *      - `PDFs/`
- *      - `Docs/`
- *      - `PPTXs/`
- *      - `Spreadsheets/`
- *      - `Code/` (ALL programming & web files: html, css, js, ts, py, json, svg together)
- *      - `Images/`
- *      - `Videos/`
+ *   1) Root PDF file: `Chat_Transcript.pdf` (complete printable transcript of the chat)
+ *   2) `Outputs/` folder strictly organized by file type:
+ *      - `Outputs/PDFs/`
+ *      - `Outputs/Docs/`
+ *      - `Outputs/PPTXs/`
+ *      - `Outputs/Spreadsheets/`
+ *      - `Outputs/Code/` (ALL programming & web files: html, css, js, ts, py, json, svg together)
+ *      - `Outputs/Quizzes/` (generated quiz JSON + recorded quiz results)
+ *      - `Outputs/Images/`
+ *      - `Outputs/Videos/`
  */
 export async function exportWorkspaceBundleZip(
   chat: ChatSession,
-  artifacts: ArtifactVersion[]
+  artifacts: ArtifactVersion[],
+  quizResultsByTitle?: Record<string, QuizResultSnapshot>
 ): Promise<GeneratedFileBlob> {
   const zip = new JSZip();
 
-  // 1. Root Full-Chat Transcript PDF
+  // 1. Root Chat Transcript PDF
   const transcriptPdf = generateFullChatPdfBlob(chat);
-  zip.file('Full_Chat_Transcript.pdf', transcriptPdf.blob);
+  zip.file('Chat_Transcript.pdf', transcriptPdf.blob);
 
-  // 2. Organized Materials Folder
-  const materialsRoot = zip.folder('Generated_Materials') ?? zip;
+  // 2. Outputs/ Folder with organized subfolders
+  const outputsRoot = zip.folder('Outputs') ?? zip;
   const usedNames = new Set<string>();
-  const putInSubfolder = (subfolder: string, filename: string, content: Blob | Uint8Array | string) => {
-    const dir = materialsRoot.folder(subfolder) ?? materialsRoot;
+  const putInSubfolder = (
+    subfolder: string,
+    filename: string,
+    content: Blob | Uint8Array | string
+  ) => {
+    const dir = outputsRoot.folder(subfolder) ?? outputsRoot;
     let finalName = filename;
     let counter = 2;
     while (usedNames.has(`${subfolder}/${finalName}`)) {
@@ -606,7 +648,7 @@ export async function exportWorkspaceBundleZip(
 
   for (let i = 0; i < artifacts.length; i++) {
     const art = artifacts[i];
-    const baseName = sanitizeFilenamePart(art.title, `Artifact_${i + 1}`);
+    if (!art) continue;
 
     if (art.kind === 'table') {
       const xlsx = await generateArtifactBlob(art, 'xlsx');
@@ -627,20 +669,43 @@ export async function exportWorkspaceBundleZip(
     }
   }
 
-  // Also capture any raw code blocks in messages not already covered as artifacts & generated media
-  const seenCodeSnippets = new Set(artifacts.map((a) => a.content.trim()));
+  // Also capture any raw code blocks in messages not already covered as artifacts,
+  // interactive quiz JSON/results, and generated media
+  const seenCodeSnippets = new Set(
+    artifacts.filter(Boolean).map((a) => a.content.trim())
+  );
   const codeBlockRegex = /```([a-zA-Z0-9_+-]+)?\s*\n([\s\S]*?)```/g;
 
   let codeCounter = 1;
   let mediaCounter = 1;
+  let quizCounter = 1;
   for (const msg of chat.messages) {
-    if (msg.role === 'assistant' && msg.content) {
+    if (msg.quizData) {
+      const quizSlug = sanitizeFilenamePart(msg.quizData.title, `Quiz_${quizCounter}`);
+      const recordedResult = quizResultsByTitle?.[msg.quizData.title];
+      const quizExportPayload = {
+        ...msg.quizData,
+        ...(recordedResult ? { userResults: recordedResult } : {}),
+        exportedAt: new Date().toISOString(),
+      };
+      putInSubfolder(
+        'Quizzes',
+        `${quizSlug}.json`,
+        JSON.stringify(quizExportPayload, null, 2)
+      );
+      quizCounter++;
+    }
+
+    if (msg.role === 'assistant' && msg.content && !msg.isError) {
       let match: RegExpExecArray | null;
+      codeBlockRegex.lastIndex = 0;
       while ((match = codeBlockRegex.exec(msg.content)) !== null) {
         const rawLang = (match[1] || 'txt').toLowerCase();
         if (rawLang === 'quiz-json') continue;
         const codeBody = match[2].trim();
-        if (!codeBody || seenCodeSnippets.has(codeBody)) continue;
+        if (!codeBody || codeBody.includes('"interactive_quiz"') || seenCodeSnippets.has(codeBody)) {
+          continue;
+        }
         seenCodeSnippets.add(codeBody);
 
         const extMap: Record<string, string> = {
@@ -677,10 +742,10 @@ export async function exportWorkspaceBundleZip(
   }
 
   const zipBlob = await zip.generateAsync({ type: 'blob' });
-  const cleanTitle = sanitizeFilenamePart(chat.title, 'Nou_AI_Chat');
+  const cleanTitle = sanitizeFilenamePart(chat.title, 'Nou_AI_Session');
   return {
     blob: zipBlob,
-    filename: `${cleanTitle}_Workspace_Bundle.zip`,
+    filename: `${cleanTitle}_Export.zip`,
     mimeType: 'application/zip',
     extension: 'zip',
   };

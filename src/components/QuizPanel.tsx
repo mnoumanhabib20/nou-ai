@@ -10,13 +10,14 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { downloadBlob, generatePdfBlob } from '../services/fileGenerator';
+import { downloadBlob, generatePdfBlob, type QuizResultSnapshot } from '../services/fileGenerator';
 import type { QuizPayload } from '../types';
 import { evaluateShortAnswer } from '../utils/quizParser';
 
 interface QuizPanelProps {
   quiz: QuizPayload;
   onClose: () => void;
+  onResultsChange?: (quizTitle: string, snapshot: QuizResultSnapshot) => void;
 }
 
 interface McqAnswerRecord {
@@ -35,7 +36,7 @@ interface ShortAnswerRecord {
 
 type AnswerRecord = McqAnswerRecord | ShortAnswerRecord;
 
-export const QuizPanel: React.FC<QuizPanelProps> = ({ quiz, onClose }) => {
+export const QuizPanel: React.FC<QuizPanelProps> = ({ quiz, onClose, onResultsChange }) => {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [answers, setAnswers] = useState<Record<number, AnswerRecord>>({});
   const [shortDraft, setShortDraft] = useState('');
@@ -49,15 +50,26 @@ export const QuizPanel: React.FC<QuizPanelProps> = ({ quiz, onClose }) => {
     setShowReport(false);
   }, [quiz]);
 
+  const total = quiz?.questions.length ?? 0;
+  const correctCount = Object.values(answers).filter((a) => a.isCorrect).length;
+  const scorePercent = total > 0 ? Math.round((correctCount / total) * 100) : 0;
+
+  useEffect(() => {
+    if (!quiz || !onResultsChange) return;
+    if (Object.keys(answers).length === 0) return;
+    onResultsChange(quiz.title, {
+      scorePercent,
+      correctCount,
+      total,
+      answers,
+    });
+  }, [quiz, answers, correctCount, total, scorePercent, onResultsChange]);
+
   if (!quiz || quiz.questions.length === 0) return null;
 
-  const total = quiz.questions.length;
   const currentQ = quiz.questions[Math.min(currentIndex, total - 1)];
   const currentAnswer = answers[currentIndex];
   const isLast = currentIndex >= total - 1;
-
-  const correctCount = Object.values(answers).filter((a) => a.isCorrect).length;
-  const scorePercent = total > 0 ? Math.round((correctCount / total) * 100) : 0;
 
   const handleSelectMcqOption = (optIndex: number) => {
     if (currentAnswer) return;

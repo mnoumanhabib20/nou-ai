@@ -24,12 +24,15 @@ import {
 } from './quizParser.ts';
 import { getMaterialSubfolder } from './exportOrganizer.ts';
 import { detectAutoToolMode, shouldEnableWebSearch } from './toolRouter.ts';
+import JSZip from 'jszip';
 import {
   extractStreamPayloadError,
   parseSseJsonLine,
   sanitizeGeminiTurns,
 } from './streamHelpers.ts';
-import type { ChatMessage } from '../types/index.ts';
+import { formatToolConnectionError } from './toolErrorHelpers.ts';
+import { exportWorkspaceBundleZip } from '../services/fileGenerator.ts';
+import type { ArtifactVersion, ChatMessage, ChatSession } from '../types/index.ts';
 
 test('estimateTokens estimates ~4 chars per token', () => {
   assert.equal(estimateTokens(''), 0);
@@ -308,4 +311,144 @@ test('parseSseJsonLine & extractStreamPayloadError parse SSE payloads and preser
   const parsedOk = parseSseJsonLine('data: {"text":"Hello"}');
   assert.ok(parsedOk);
   assert.equal(extractStreamPayloadError(parsedOk), null);
+});
+
+test('formatToolConnectionError converts scope/auth/403 JSON errors into "<Tool> not connected"', () => {
+  const googleSheets403 =
+    'Google Workspace API error (403): { "error": { "code": 403, "message": "Request had insufficient authentication scopes.", "status": "PERMISSION_DENIED", "details": [{ "reason": "ACCESS_TOKEN_SCOPE_INSUFFICIENT", "metadata": { "service": "sheets.googleapis.com" } }] } }';
+  assert.equal(
+    formatToolConnectionError('Google Sheets', new Error(googleSheets403)),
+    'Google Sheets not connected'
+  );
+  assert.equal(
+    formatToolConnectionError('Google Docs', 'Request had insufficient authentication scopes.', 403),
+    'Google Docs not connected'
+  );
+  assert.equal(
+    formatToolConnectionError('Google Drive', undefined, 401),
+    'Google Drive not connected'
+  );
+  assert.equal(
+    formatToolConnectionError('Gmail', 'UNAUTHENTICATED'),
+    'Gmail not connected'
+  );
+  assert.equal(
+    formatToolConnectionError('Google Calendar', '{"message":"Bad credentials"}', 401),
+    'Google Calendar not connected'
+  );
+  assert.equal(
+    formatToolConnectionError('GitHub', 'Bad credentials', 401),
+    'GitHub not connected'
+  );
+  assert.equal(
+    formatToolConnectionError('Google Docs', 'Entity was not found', 404),
+    'Google Docs file not found. Check the URL or ID.'
+  );
+});
+
+test('exportWorkspaceBundleZip bundles Chat_Transcript.pdf at root and organized Outputs/ artifacts & quizzes', async () => {
+  const chat: ChatSession = {
+    id: 'chat-zip-test',
+    title: 'Student Records Export',
+    createdAt: 1000,
+    updatedAt: 2000,
+    presetId: 'general',
+    toolMode: 'general',
+    thinkingLevel: 'low',
+    selectedMode: 'auto',
+    draft: '',
+    pinned: false,
+    messages: [
+      {
+        id: 'm1',
+        role: 'user',
+        content: 'Create a student scores spreadsheet and a 1-question quiz.',
+        createdAt: 1000,
+      },
+      {
+        id: 'm2',
+        role: 'assistant',
+        content:
+          'Here is your spreadsheet and web app.\n\n```html\n<!doctype html><html><body><h1>Scores</h1></body></html>\n```',
+        createdAt: 1500,
+        quizData: {
+          title: 'Quick Math Check',
+          mode: 'mcq',
+          questions: [
+            {
+              id: '1',
+              question: 'What is 2 + 2?',
+              options: ['3', '4', '5', '6'],
+              correctIndex: 1,
+            },
+          ],
+        },
+      },
+    ],
+  };
+
+  const artifacts: ArtifactVersion[] = [
+    {
+      version: 1,
+      title: 'Student Scores',
+      kind: 'table',
+      language: 'csv',
+      content: 'Name,Score\nAli,95\nSara,92',
+      tableData: {
+        headers: ['Name', 'Score'],
+        rows: [
+          ['Ali', '95'],
+          ['Sara', '92'],
+        ],
+      },
+      createdAt: 1500,
+    },
+    {
+      version: 1,
+      title: 'Scores App',
+      kind: 'html',
+      language: 'html',
+      content: '<!doctype html><html><body><h1>Scores</h1></body></html>',
+      createdAt: 1500,
+    },
+  ];
+
+  const bundle = await exportWorkspaceBundleZip(chat, artifacts, {
+    'Quick Math Check': {
+      scorePercent: 100,
+      correctCount: 1,
+      total: 1,
+      answers: { 0: { kind: 'mcq', selectedIndex: 1, isCorrect: true } },
+    },
+  });
+
+  assert.equal(bundle.extension, 'zip');
+  assert.ok(bundle.filename.endsWith('_Export.zip'));
+
+  const loaded = await JSZip.loadAsync(await bundle.blob.arrayBuffer());
+  const filePaths = Object.keys(loaded.files).filter((p) => !loaded.files[p].dir);
+
+  assert.ok(filePaths.includes('Chat_Transcript.pdf'), `Expected Chat_Transcript.pdf in ${filePaths.join(', ')}`);
+  const pdfHeader = await loaded.file('Chat_Transcript.pdf')!.async('string');
+  assert.ok(pdfHeader.startsWith('%PDF-'), 'Chat_Transcript.pdf must be a valid PDF');
+
+  assert.ok(
+    filePaths.includes('Outputs/Spreadsheets/Student_Scores.xlsx'),
+    `Expected spreadsheet in Outputs/Spreadsheets/: ${filePaths.join(', ')}`
+  );
+  assert.ok(
+    filePaths.includes('Outputs/Code/Scores_App.html'),
+    `Expected HTML app in Outputs/Code/: ${filePaths.join(', ')}`
+  );
+  assert.ok(
+    filePaths.includes('Outputs/Quizzes/Quick_Math_Check.json'),
+    `Expected quiz JSON in Outputs/Quizzes/: ${filePaths.join(', ')}`
+  );
+
+  const quizJson = JSON.parse(
+    await loaded.file('Outputs/Quizzes/Quick_Math_Check.json')!.async('string')
+  ) as { title: string; userResults?: { scorePercent: number; correctCount: number } };
+  assert.equal(quizJson.title, 'Quick Math Check');
+  assert.equal(quizJson.userResults?.scorePercent, 100);
+  assert.equal(quizJson.userResults?.correctCount, 1);
 });
