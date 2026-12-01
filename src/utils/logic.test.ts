@@ -49,6 +49,7 @@ import {
   extractRecommendedModelFromError,
   getFallbackModelsForProvider,
   isModelUnavailableError,
+  isNonChatModel,
   rankAndFilterModels,
   upgradeDeprecatedModel,
 } from './modelResolver.ts';
@@ -569,6 +570,35 @@ test('modelResolver upgrades deprecated Gemini models, ranks latest models first
   assert.equal(chain[0], 'gemini-3.8-flash');
   assert.ok(chain.includes('gemini-4-hydrogen'));
   assert.ok(!chain.includes('gemini-2.5-flash'));
+
+  // Non-chat/image/zero-quota models are excluded from text chat defaults, ranking, and fallback chains
+  assert.equal(isNonChatModel('gemini-3.1-flash-image'), true);
+  assert.equal(isNonChatModel('gemini-2.5-flash-image'), true);
+  assert.equal(isNonChatModel('gemini-nano-banana-2.1'), true);
+  assert.equal(isNonChatModel('gemini-3.8-flash'), false);
+  assert.equal(upgradeDeprecatedModel('gemini', 'gemini-3.1-flash-image'), 'gemini-3.8-flash');
+
+  const rankedWithoutImages = rankAndFilterModels('gemini', [
+    'gemini-3.1-flash-image',
+    'gemini-2.5-flash-image',
+    'text-embedding-004',
+    'gemini-3.8-flash',
+    'gemini-3.1-flash-lite',
+  ]);
+  assert.deepEqual(rankedWithoutImages, ['gemini-3.8-flash', 'gemini-3.1-flash-lite']);
+
+  const imageOnlyFallback = rankAndFilterModels('gemini', ['gemini-3.1-flash-image']);
+  assert.ok(!imageOnlyFallback.includes('gemini-3.1-flash-image'));
+  assert.ok(imageOnlyFallback.includes('gemini-3.8-flash'));
+
+  const textFallbackChain = getFallbackModelsForProvider(
+    'gemini',
+    'gemini-3.8-flash',
+    ['gemini-3.1-flash-image', 'gemini-3.1-flash-lite'],
+    'Quota exceeded 429 limit: 0'
+  );
+  assert.ok(!textFallbackChain.includes('gemini-3.1-flash-image'));
+  assert.ok(textFallbackChain.includes('gemini-3.1-flash-lite'));
 });
 
 test('endpointResolver normalizes base URLs, prevents /v1/v1 or /models/models, and handles 405 fallback & nested errors', () => {

@@ -9,6 +9,7 @@ import {
   Check,
   CheckSquare,
   ChevronDown,
+  ChevronRight,
   ClipboardCheck,
   Command,
   Copy,
@@ -92,6 +93,7 @@ import {
   stripQuizJsonBlock,
 } from '../utils/quizParser';
 import { buildGlobalTrainingPromptBlock } from '../utils/crossChatMemory';
+import { isNonChatModel } from '../utils/modelResolver';
 import { detectAutoToolMode, shouldEnableWebSearch } from '../utils/toolRouter';
 import { formatToolConnectionError } from '../utils/toolErrorHelpers';
 import { ArtifactPanel } from './ArtifactPanel';
@@ -230,6 +232,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [quizResultsByTitle, setQuizResultsByTitle] = useState<
     Record<string, QuizResultSnapshot>
   >({});
+  const [expandedFailoverIds, setExpandedFailoverIds] = useState<Record<string, boolean>>({});
+  const [expandedMemoryIds, setExpandedMemoryIds] = useState<Record<string, boolean>>({});
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -409,7 +413,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     ];
 
     for (const ep of customList) {
-      const models = ep.availableModels.length > 0 ? ep.availableModels : [ep.defaultModel];
+      const models = (ep.availableModels.length > 0 ? ep.availableModels : [ep.defaultModel]).filter(
+        (m) => !isNonChatModel(m)
+      );
       for (const m of models) {
         items.push({
           value: `custom:${ep.id}:${m}`,
@@ -1440,50 +1446,82 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                           )}
                           <p className="whitespace-pre-wrap break-words">{msg.content}</p>
                         </div>
-                        {msg.learnedMemoryChanges && msg.learnedMemoryChanges.length > 0 && (
-                          <div className="mt-1.5 flex max-w-[92%] sm:max-w-[85%] flex-wrap items-center justify-end gap-2 text-[11px] text-blue-700 dark:text-blue-300">
-                            <span className="inline-flex items-center gap-1 rounded-lg border border-blue-200 dark:border-blue-900/60 bg-blue-50/80 dark:bg-blue-950/30 px-2.5 py-1">
-                              <Brain className="h-3 w-3 shrink-0" />
-                              <span>
-                                {msg.learnedMemoryChanges[0].action === 'removed'
-                                  ? `Removed rule: ${msg.learnedMemoryChanges[0].title}`
-                                  : `Adopted across all chats: ${msg.learnedMemoryChanges
-                                      .map((c) => c.title)
-                                      .join(', ')}`}
-                              </span>
-                            </span>
-                            {msg.learnedMemoryChanges.some((c) => c.action === 'added') && (
+                        {msg.learnedMemoryChanges && msg.learnedMemoryChanges.length > 0 && (() => {
+                          const isMemoryExpanded = Boolean(expandedMemoryIds[msg.id]);
+                          const firstChange = msg.learnedMemoryChanges[0];
+                          const summaryText =
+                            firstChange.action === 'removed'
+                              ? `Removed memory · ${msg.learnedMemoryChanges.map((c) => c.title).join(', ')}`
+                              : `Updated memory · ${msg.learnedMemoryChanges.map((c) => c.title).join(', ')}`;
+                          return (
+                            <div className="mt-1.5 flex max-w-[92%] sm:max-w-[85%] flex-col items-end">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  for (const ch of msg.learnedMemoryChanges ?? []) {
-                                    if (ch.action === 'added') {
-                                      deleteCustomInstruction(ch.id);
-                                    }
-                                  }
-                                  updateMessageContent(activeChat.id, msg.id, (prev) => ({
+                                aria-expanded={isMemoryExpanded}
+                                onClick={() =>
+                                  setExpandedMemoryIds((prev) => ({
                                     ...prev,
-                                    learnedMemoryChanges: undefined,
-                                  }));
-                                }}
-                                className="font-medium text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 underline"
+                                    [msg.id]: !prev[msg.id],
+                                  }))
+                                }
+                                className="inline-flex items-center gap-1.5 rounded-md px-1 py-0.5 text-[11px] text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 transition-colors"
                               >
-                                Undo
+                                <Brain className="h-3 w-3 shrink-0 opacity-75" />
+                                <span className="truncate">{summaryText}</span>
+                                <ChevronRight
+                                  className={`h-3 w-3 shrink-0 opacity-70 transition-transform duration-150 ${
+                                    isMemoryExpanded ? 'rotate-90' : ''
+                                  }`}
+                                />
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => setSettingsModalOpen(true, 'instructions')}
-                              className="font-medium text-blue-600 dark:text-blue-400 hover:underline"
-                            >
-                              Manage
-                            </button>
-                          </div>
-                        )}
+                              {isMemoryExpanded && (
+                                <div className="mt-1 flex flex-col items-end gap-1 border-r border-zinc-200 dark:border-zinc-800 pr-2.5 py-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                                  {msg.learnedMemoryChanges.map((ch) => (
+                                    <span key={`${ch.id}-${ch.action}`} className="text-right">
+                                      {ch.action === 'removed'
+                                        ? `Removed across all chats: ${ch.text}`
+                                        : ch.action === 'updated'
+                                        ? `Updated across all chats: ${ch.text}`
+                                        : `Saved across all chats: ${ch.text}`}
+                                    </span>
+                                  ))}
+                                  <div className="flex items-center gap-3 pt-0.5">
+                                    {msg.learnedMemoryChanges.some((c) => c.action === 'added') && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          for (const ch of msg.learnedMemoryChanges ?? []) {
+                                            if (ch.action === 'added') {
+                                              deleteCustomInstruction(ch.id);
+                                            }
+                                          }
+                                          updateMessageContent(activeChat.id, msg.id, (prev) => ({
+                                            ...prev,
+                                            learnedMemoryChanges: undefined,
+                                          }));
+                                        }}
+                                        className="font-medium text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 underline underline-offset-2"
+                                      >
+                                        Undo
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => setSettingsModalOpen(true, 'instructions')}
+                                      className="font-medium text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100 underline underline-offset-2"
+                                    >
+                                      Manage
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </>
                       ) : (
                         <div className="w-full min-w-0 max-w-full space-y-2.5">
-                          {/* Model indicator, Telemetry & Failover badge */}
+                          {/* Model indicator & Telemetry */}
                           <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
                             <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-900 dark:text-zinc-100">
                               <span className="inline-flex h-5 w-6 items-center justify-center overflow-hidden rounded-md bg-white ring-1 ring-zinc-200/80 dark:ring-zinc-700/80 shrink-0">
@@ -1517,19 +1555,53 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                                 · {msg.tokenUsage.outputTokens} tok
                               </span>
                             )}
-                            {msg.failoverNotice && (
-                              <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
-                                <RefreshCw className="h-3 w-3" />
-                                <span>
-                                  Switched to{' '}
-                                  {PROVIDERS[msg.failoverNotice.toProvider as ProviderId]?.shortName ||
-                                    customEndpoints[msg.failoverNotice.toProvider]?.name ||
-                                    msg.failoverNotice.toProvider}{' '}
-                                  ({msg.failoverNotice.toModel}) due to {msg.failoverNotice.reason}
-                                </span>
-                              </span>
-                            )}
                           </div>
+
+                          {msg.failoverNotice && (() => {
+                            const isFailoverExpanded = Boolean(expandedFailoverIds[msg.id]);
+                            const toProviderName =
+                              PROVIDERS[msg.failoverNotice.toProvider as ProviderId]?.shortName ||
+                              customEndpoints[msg.failoverNotice.toProvider]?.name ||
+                              msg.failoverNotice.toProvider;
+                            const fromProviderName =
+                              PROVIDERS[msg.failoverNotice.fromProvider as ProviderId]?.shortName ||
+                              customEndpoints[msg.failoverNotice.fromProvider]?.name ||
+                              msg.failoverNotice.fromProvider;
+                            return (
+                              <div className="-mt-1">
+                                <button
+                                  type="button"
+                                  aria-expanded={isFailoverExpanded}
+                                  onClick={() =>
+                                    setExpandedFailoverIds((prev) => ({
+                                      ...prev,
+                                      [msg.id]: !prev[msg.id],
+                                    }))
+                                  }
+                                  className="inline-flex items-center gap-1.5 rounded-md py-0.5 text-[11px] text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 transition-colors"
+                                >
+                                  <RefreshCw className="h-3 w-3 shrink-0 opacity-75" />
+                                  <span>
+                                    Switched to {toProviderName} ({msg.failoverNotice.toModel})
+                                  </span>
+                                  <ChevronRight
+                                    className={`h-3 w-3 shrink-0 opacity-70 transition-transform duration-150 ${
+                                      isFailoverExpanded ? 'rotate-90' : ''
+                                    }`}
+                                  />
+                                </button>
+                                {isFailoverExpanded && (
+                                  <div className="mt-1 ml-1 border-l border-zinc-200 dark:border-zinc-800 pl-2.5 py-0.5 text-[11px] text-zinc-500 dark:text-zinc-400 space-y-0.5">
+                                    <div>
+                                      From {fromProviderName} ({msg.failoverNotice.fromModel}) →{' '}
+                                      {toProviderName} ({msg.failoverNotice.toModel})
+                                    </div>
+                                    <div>Reason: {msg.failoverNotice.reason}</div>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
 
                           {msg.isError ? (
                             <div className="flex items-start gap-2 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 p-3.5 text-sm text-rose-800 dark:text-rose-200 break-words">

@@ -16,6 +16,7 @@ import {
   upgradeDeprecatedModel,
 } from './src/utils/modelResolver.ts';
 import { sanitizeGeminiTurns } from './src/utils/streamHelpers.ts';
+import { shouldFailoverStatus } from './src/utils/contextGuard.ts';
 import {
   buildEndpointUrl,
   normalizeEndpointBaseUrl,
@@ -572,6 +573,7 @@ async function startServer() {
           const shouldSwitchModel =
             !emittedText &&
             (isModelUnavailableError(errStatus, errMsg) ||
+              shouldFailoverStatus(errStatus, errMsg) ||
               errStatus === 404 ||
               errStatus === 429 ||
               errStatus === 503 ||

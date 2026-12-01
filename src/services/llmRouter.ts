@@ -18,6 +18,7 @@ import {
 import {
   getFallbackModelsForProvider,
   isModelUnavailableError,
+  isNonChatModel,
   rankAndFilterModels,
   upgradeDeprecatedModel,
   type ModelFamilyKind,
@@ -840,7 +841,7 @@ function buildCandidateQueue(options: RouteStreamOptions): CandidateEntry[] {
           model: resolvedModel,
           originalModel: rawModel,
           familyKind,
-          availableModels: ep.availableModels,
+          availableModels: ep.availableModels.filter((m) => !isNonChatModel(m)),
           contextWindow: ep.protocol === 'gemini' ? 1_000_000 : 128_000,
           supportsVision:
             ep.protocol !== 'openai-compatible' ||
@@ -922,7 +923,7 @@ function buildCandidateQueue(options: RouteStreamOptions): CandidateEntry[] {
         model,
         originalModel: rawModel,
         familyKind,
-        availableModels: ep.availableModels,
+        availableModels: ep.availableModels.filter((m) => !isNonChatModel(m)),
         contextWindow: ep.protocol === 'gemini' ? 1_000_000 : 128_000,
         supportsVision,
         customEndpoint: ep,
@@ -1146,6 +1147,7 @@ export async function streamWithAutoFailover(
         const canRetrySameProviderModel =
           !streamedAnyToken &&
           (isModelUnavailableError(status, message) ||
+            shouldFailoverStatus(status, message) ||
             ((candidate.familyKind === 'gemini' || candidate.familyKind === 'gemini-server') &&
               (status === 404 || status === 503 || status === 504)));
 
@@ -1155,7 +1157,7 @@ export async function streamWithAutoFailover(
             activeModel,
             candidate.availableModels,
             message
-          ).filter((m) => !triedModelsOnCandidate.has(m));
+          ).filter((m) => !triedModelsOnCandidate.has(m) && !isNonChatModel(m));
 
           if (fallbackModels.length > 0) {
             if (!initialAttempt) {

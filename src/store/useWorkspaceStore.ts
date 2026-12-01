@@ -33,6 +33,7 @@ import {
 } from '../utils/crossChatMemory';
 import { decryptApiKey, encryptApiKey } from '../utils/cryptoVault';
 import {
+  isNonChatModel,
   rankAndFilterModels,
   upgradeDeprecatedModel,
   type ModelFamilyKind,
@@ -1126,14 +1127,24 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const pin = get().pinProtected ? get().activePin : undefined;
     const encrypted = await encryptApiKey(rawKey.trim(), pin);
     const prevEntry = get().storedKeys[provider];
+    const sanitizedFetchedModels = meta?.fetchedModels
+      ? rankAndFilterModels(provider, meta.fetchedModels)
+      : prevEntry?.fetchedModels
+      ? rankAndFilterModels(provider, prevEntry.fetchedModels)
+      : undefined;
+    const rawSelectedModel = meta?.selectedModel ?? prevEntry?.selectedModel;
+    const sanitizedSelectedModel = rawSelectedModel
+      ? upgradeDeprecatedModel(provider, rawSelectedModel)
+      : undefined;
+
     const storedEntry: StoredProviderKey = {
       provider,
       ...encrypted,
       isValid: meta?.isValid ?? prevEntry?.isValid,
       lastTestedAt: meta?.isValid ? Date.now() : prevEntry?.lastTestedAt,
       lastLatencyMs: meta?.latencyMs ?? prevEntry?.lastLatencyMs,
-      fetchedModels: meta?.fetchedModels ?? prevEntry?.fetchedModels,
-      selectedModel: meta?.selectedModel ?? prevEntry?.selectedModel,
+      fetchedModels: sanitizedFetchedModels,
+      selectedModel: sanitizedSelectedModel,
       tokenAllowance:
         meta?.tokenAllowance ??
         prevEntry?.tokenAllowance ??
@@ -1145,8 +1156,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const nextDecrypted = { ...get().decryptedKeys, [provider]: rawKey.trim() };
 
     set({ storedKeys: nextStored, decryptedKeys: nextDecrypted });
-    if (meta?.selectedModel) {
-      const nextModels = { ...get().selectedModelsByProvider, [provider]: meta.selectedModel };
+    if (sanitizedSelectedModel) {
+      const nextModels = {
+        ...get().selectedModelsByProvider,
+        [provider]: sanitizedSelectedModel,
+      };
       set({ selectedModelsByProvider: nextModels });
     }
     persistStateVault(get());
@@ -1184,17 +1198,41 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const encrypted = await encryptApiKey(input.rawKey.trim(), pin);
     const prev = get().customEndpoints[id];
 
+    const familyKind: ModelFamilyKind =
+      input.protocol === 'gemini'
+        ? 'gemini'
+        : input.protocol === 'anthropic'
+        ? 'anthropic'
+        : input.resolvedBaseUrl.includes('openai.com')
+        ? 'openai'
+        : input.resolvedBaseUrl.includes('groq.com')
+        ? 'groq'
+        : input.resolvedBaseUrl.includes('openrouter.ai')
+        ? 'openrouter'
+        : input.resolvedBaseUrl.includes('deepseek.com')
+        ? 'deepseek'
+        : 'openai-compatible';
+
+    const rankedInputModels = rankAndFilterModels(familyKind, input.availableModels);
+    const rawDefault = input.defaultModel.trim();
+    const safeDefaultModel =
+      rawDefault && !isNonChatModel(rawDefault)
+        ? upgradeDeprecatedModel(familyKind, rawDefault)
+        : rankedInputModels[0] || upgradeDeprecatedModel(familyKind, rawDefault || 'gpt-4o-mini');
+
+    const safeAvailableModels =
+      rankedInputModels.length > 0
+        ? rankedInputModels
+        : [safeDefaultModel];
+
     const entry: CustomEndpointConfig = {
       id,
       name: input.name.trim() || 'Custom Provider',
       sourceUrl: input.sourceUrl.trim(),
       resolvedBaseUrl: input.resolvedBaseUrl.trim(),
       protocol: input.protocol,
-      defaultModel: input.defaultModel.trim() || input.availableModels[0] || 'gpt-4o-mini',
-      availableModels:
-        input.availableModels.length > 0
-          ? input.availableModels
-          : [input.defaultModel.trim() || 'gpt-4o-mini'],
+      defaultModel: safeDefaultModel,
+      availableModels: safeAvailableModels,
       ...encrypted,
       isValid: input.isValid ?? prev?.isValid,
       lastTestedAt: input.isValid ? Date.now() : prev?.lastTestedAt,
@@ -1236,9 +1274,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   setCustomEndpointModel: (id, modelId) => {
     const existing = get().customEndpoints[id];
     if (!existing) return;
+    const familyKind: ModelFamilyKind =
+      existing.protocol === 'gemini'
+        ? 'gemini'
+        : existing.protocol === 'anthropic'
+        ? 'anthropic'
+        : 'openai-compatible';
+    const nextModel = isNonChatModel(modelId)
+      ? existing.availableModels.find((m) => !isNonChatModel(m)) ||
+        upgradeDeprecatedModel(familyKind, modelId)
+      : modelId;
     const nextCustom = {
       ...get().customEndpoints,
-      [id]: { ...existing, defaultModel: modelId },
+      [id]: { ...existing, defaultModel: nextModel },
     };
     set({ customEndpoints: nextCustom });
     persistStateVault(get());

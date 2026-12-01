@@ -35,13 +35,19 @@ const LATEST_DEFAULTS_BY_KIND: Record<ModelFamilyKind, string[]> = {
 };
 
 const NON_CHAT_MODEL_RE =
-  /\b(embedding|embed|aqa|imagen|veo|tts|whisper|dall-e|moderation|transcribe|realtime|sora|lyria|robotics|computer-use|bison|gecko)\b/i;
+  /(?:^|[-_/:])(embedding|embed|aqa|imagen|veo|tts|whisper|dall-e|moderation|transcribe|realtime|sora|lyria|robotics|computer-use|bison|gecko|image|imagegen|nano-banana|audio|speech|search-only)(?:$|[-_/:.0-9])/i;
 
 const DEPRECATED_GEMINI_RE =
   /^(?:models\/)?gemini-(?:1\.0|1\.5|2\.0|2\.5|pro-vision)(?:[-.]|$)/i;
 
 export function normalizeModelId(modelId: string): string {
   return modelId.trim().replace(/^models\//i, '');
+}
+
+export function isNonChatModel(modelId: string): boolean {
+  const clean = normalizeModelId(modelId);
+  if (!clean) return false;
+  return NON_CHAT_MODEL_RE.test(clean);
 }
 
 export function isDeprecatedGeminiModel(modelId: string): boolean {
@@ -51,15 +57,16 @@ export function isDeprecatedGeminiModel(modelId: string): boolean {
 }
 
 /**
- * Automatically upgrades known deprecated/legacy Gemini model IDs to the latest
- * equivalent model so saved browser state or legacy defaults never fail with 404/deprecated errors.
+ * Automatically upgrades known deprecated/legacy Gemini model IDs or accidental
+ * image/embedding/non-chat model IDs to the latest working text-chat model so
+ * saved browser state or defaults never hit zero-quota image/404 errors on normal prompts.
  */
 export function upgradeDeprecatedModel(
   kind: ModelFamilyKind,
   modelId: string
 ): string {
   const clean = normalizeModelId(modelId);
-  if (!clean) {
+  if (!clean || isNonChatModel(clean)) {
     return LATEST_DEFAULTS_BY_KIND[kind][0] || 'gemini-3.8-flash';
   }
   if ((kind === 'gemini' || kind === 'gemini-server') && isDeprecatedGeminiModel(clean)) {
@@ -207,8 +214,8 @@ function scoreModelForRanking(kind: ModelFamilyKind, modelId: string): number {
 }
 
 /**
- * Filters out non-chat/deprecated models and ranks the newest, most reliable
- * chat models first so API key tests always adopt a current production model.
+ * Filters out non-chat (image/embedding/audio/video) and deprecated models and ranks
+ * the newest, most reliable text-chat models first.
  */
 export function rankAndFilterModels(
   kind: ModelFamilyKind,
@@ -220,20 +227,31 @@ export function rankAndFilterModels(
   if (unique.length === 0) return [];
 
   const filtered = unique.filter((id) => {
-    if (NON_CHAT_MODEL_RE.test(id)) return false;
+    if (isNonChatModel(id)) return false;
     if ((kind === 'gemini' || kind === 'gemini-server') && isDeprecatedGeminiModel(id)) {
       return false;
     }
     return true;
   });
 
-  const pool = filtered.length > 0 ? filtered : unique;
-  return [...pool].sort((a, b) => scoreModelForRanking(kind, b) - scoreModelForRanking(kind, a));
+  if (filtered.length > 0) {
+    return [...filtered].sort(
+      (a, b) => scoreModelForRanking(kind, b) - scoreModelForRanking(kind, a)
+    );
+  }
+
+  const defaults = LATEST_DEFAULTS_BY_KIND[kind] ?? [];
+  if (defaults.length > 0) {
+    return [...defaults];
+  }
+
+  const nonImageFallback = unique.filter((id) => !isNonChatModel(id));
+  return nonImageFallback;
 }
 
 /**
- * Builds an ordered list of fallback models to try on the SAME provider before
- * switching to another provider (including any model suggested in an error message).
+ * Builds an ordered list of working text-chat fallback models to try on the SAME provider
+ * before switching to another provider (excluding image/embedding/non-chat models).
  */
 export function getFallbackModelsForProvider(
   kind: ModelFamilyKind,
@@ -246,19 +264,19 @@ export function getFallbackModelsForProvider(
 
   if (errorMessage) {
     const suggested = extractRecommendedModelFromError(errorMessage);
-    if (suggested && suggested !== cleanCurrent) {
+    if (suggested && suggested !== cleanCurrent && !isNonChatModel(suggested)) {
       candidates.push(suggested);
     }
   }
 
   for (const m of LATEST_DEFAULTS_BY_KIND[kind] ?? []) {
-    if (m !== cleanCurrent && !candidates.includes(m)) {
+    if (m !== cleanCurrent && !isNonChatModel(m) && !candidates.includes(m)) {
       candidates.push(m);
     }
   }
 
   for (const m of rankAndFilterModels(kind, availableModels)) {
-    if (m !== cleanCurrent && !candidates.includes(m)) {
+    if (m !== cleanCurrent && !isNonChatModel(m) && !candidates.includes(m)) {
       candidates.push(m);
     }
   }

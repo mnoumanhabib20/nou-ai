@@ -32,6 +32,7 @@ import { calculateTokenBudget, formatCompactTokens } from '../utils/contextGuard
 import { maskApiKey } from '../utils/cryptoVault';
 import {
   isDeprecatedGeminiModel,
+  isNonChatModel,
   upgradeDeprecatedModel,
 } from '../utils/modelResolver';
 import {
@@ -199,7 +200,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       const models =
         result.models.length > 0 ? result.models : ep.availableModels;
       const cleanedCurrent =
-        ep.protocol === 'gemini' && isDeprecatedGeminiModel(ep.defaultModel)
+        isNonChatModel(ep.defaultModel) ||
+        (ep.protocol === 'gemini' && isDeprecatedGeminiModel(ep.defaultModel))
           ? ''
           : ep.defaultModel;
       const chosenModel =
@@ -292,6 +294,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       const currentSelected = selectedModelsByProvider[provider];
       const nonDeprecatedCurrent =
         currentSelected &&
+        !isNonChatModel(currentSelected) &&
         !((provider === 'gemini' || provider === 'gemini-server') &&
           isDeprecatedGeminiModel(currentSelected))
           ? currentSelected
@@ -756,11 +759,13 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                             aria-label={`Select model for ${ep.name}`}
                             className="min-w-0 flex-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2 py-1 text-xs text-zinc-800 dark:text-zinc-200"
                           >
-                            {ep.availableModels.map((m) => (
-                              <option key={m} value={m}>
-                                {m}
-                              </option>
-                            ))}
+                            {ep.availableModels
+                              .filter((m) => !isNonChatModel(m))
+                              .map((m) => (
+                                <option key={m} value={m}>
+                                  {m}
+                                </option>
+                              ))}
                           </select>
                           <button
                             type="button"
