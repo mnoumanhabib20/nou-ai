@@ -1,4 +1,5 @@
-import express, { Request, Response } from 'express';
+import express from 'express';
+import type { Request, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
@@ -7,7 +8,14 @@ import net from 'net';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import { sanitizeGeminiTurns } from './src/utils/streamHelpers';
+import {
+  extractRecommendedModelFromError,
+  getFallbackModelsForProvider,
+  isModelUnavailableError,
+  rankAndFilterModels,
+  upgradeDeprecatedModel,
+} from './src/utils/modelResolver.ts';
+import { sanitizeGeminiTurns } from './src/utils/streamHelpers.ts';
 
 dotenv.config();
 
@@ -15,7 +23,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const isProduction = process.env.NODE_ENV === 'production';
+const isProduction =
+  process.env.NODE_ENV === 'production' ||
+  Boolean(process.env.K_SERVICE) ||
+  process.env.npm_lifecycle_event === 'start';
 const WORKSPACE_OWNER_EMAIL = (
   process.env.OWNER_EMAIL || 'mnoumanhabib20@gmail.com'
 ).toLowerCase();
@@ -204,6 +215,7 @@ function getAppBaseUrl(req: Request): string {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', true);
   app.use(express.json({ limit: '15mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -288,12 +300,15 @@ async function startServer() {
       const fetchedModels = (pager.page ?? [])
         .map((m) => (m.name || '').replace(/^models\//, ''))
         .filter(Boolean);
-      const preferredModels = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
-      const models = Array.from(new Set([...preferredModels, ...fetchedModels])).slice(0, 10);
+      const preferredModels = ['gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen'];
+      const models = rankAndFilterModels(
+        'gemini-server',
+        Array.from(new Set([...preferredModels, ...fetchedModels]))
+      ).slice(0, 12);
 
       res.json({
         ok: true,
-        model: 'gemini-3.1-flash-lite',
+        model: models[0] || 'gemini-3.1-flash-lite',
         latencyMs: Date.now() - start,
         models,
       });
@@ -379,7 +394,10 @@ async function startServer() {
       enableSearch?: boolean;
     };
 
-    let selectedModel = model || 'gemini-3.1-flash-lite';
+    let selectedModel = upgradeDeprecatedModel(
+      'gemini-server',
+      model || 'gemini-3.1-flash-lite'
+    );
     if (thinkingLevel === 'astra' && selectedModel !== 'gemini-4-neon') {
       selectedModel = 'gemini-4-hydrogen';
     }
@@ -524,16 +542,64 @@ async function startServer() {
     try {
       let actualModel = selectedModel;
       let emittedText = false;
-      try {
-        emittedText = await runModelStream(actualModel);
-      } catch (primaryErr: unknown) {
-        if (controller.signal.aborted) throw primaryErr;
-        if (actualModel === 'gemini-3.1-flash-lite') {
-          actualModel = 'gemini-4-hydrogen';
-          emittedText = await runModelStream(actualModel);
-        } else {
-          throw primaryErr;
+      const triedModels = new Set<string>();
+      const pendingModels: string[] = [selectedModel];
+      let lastModelErr: unknown = null;
+
+      while (pendingModels.length > 0) {
+        const candidateModel = pendingModels.shift()!;
+        if (triedModels.has(candidateModel)) continue;
+        triedModels.add(candidateModel);
+        actualModel = candidateModel;
+
+        try {
+          emittedText = await runModelStream(candidateModel);
+          lastModelErr = null;
+          break;
+        } catch (modelErr: unknown) {
+          if (controller.signal.aborted) throw modelErr;
+          lastModelErr = modelErr;
+          const errMsg = modelErr instanceof Error ? modelErr.message : String(modelErr);
+          const errStatus =
+            typeof (modelErr as { status?: number })?.status === 'number'
+              ? (modelErr as { status: number }).status
+              : 0;
+
+          const shouldSwitchModel =
+            !emittedText &&
+            (isModelUnavailableError(errStatus, errMsg) ||
+              errStatus === 404 ||
+              errStatus === 429 ||
+              errStatus === 503 ||
+              errStatus === 504);
+
+          if (shouldSwitchModel) {
+            const suggested = extractRecommendedModelFromError(errMsg);
+            const fallbackPool = getFallbackModelsForProvider(
+              'gemini-server',
+              candidateModel,
+              ['gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-4-neon'],
+              errMsg
+            );
+            const orderedNext = [
+              ...(suggested ? [suggested] : []),
+              ...fallbackPool,
+            ].filter((m) => !triedModels.has(m));
+            for (const nextModel of orderedNext) {
+              if (!pendingModels.includes(nextModel)) {
+                pendingModels.push(nextModel);
+              }
+            }
+            if (pendingModels.length > 0) {
+              continue;
+            }
+          }
+          throw modelErr;
         }
+      }
+
+      if (lastModelErr) {
+        throw lastModelErr;
       }
 
       if (!emittedText && !controller.signal.aborted) {
@@ -1395,8 +1461,17 @@ async function startServer() {
     const distPath = path.resolve(__dirname, 'dist');
     app.use('/nou-ai', express.static(distPath));
     app.use(express.static(distPath));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    app.get('*', (req: Request, res: Response) => {
+      if (req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'API endpoint not found' });
+        return;
+      }
+      const indexHtmlPath = path.join(distPath, 'index.html');
+      if (!fs.existsSync(indexHtmlPath)) {
+        res.status(503).send('Application build artifacts are missing. Run npm run build.');
+        return;
+      }
+      res.sendFile(indexHtmlPath);
     });
   } else {
     const { createServer: createViteServer } = await import('vite');

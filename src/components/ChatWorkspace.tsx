@@ -91,6 +91,7 @@ import {
   parseQuizFromContent,
   stripQuizJsonBlock,
 } from '../utils/quizParser';
+import { buildGlobalTrainingPromptBlock } from '../utils/crossChatMemory';
 import { detectAutoToolMode, shouldEnableWebSearch } from '../utils/toolRouter';
 import { formatToolConnectionError } from '../utils/toolErrorHelpers';
 import { ArtifactPanel } from './ArtifactPanel';
@@ -172,6 +173,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const setDriveSyncStatus = useWorkspaceStore((s) => s.setDriveSyncStatus);
   const setIsStreaming = useWorkspaceStore((s) => s.setIsStreaming);
   const recordProviderTokenUsage = useWorkspaceStore((s) => s.recordProviderTokenUsage);
+  const learnInstructionsFromChat = useWorkspaceStore((s) => s.learnInstructionsFromChat);
+  const deleteCustomInstruction = useWorkspaceStore((s) => s.deleteCustomInstruction);
+  const adoptWorkingModel = useWorkspaceStore((s) => s.adoptWorkingModel);
 
   const activeChat = useMemo(
     () => chats.find((c) => c.id === activeChatId) ?? chats[0],
@@ -799,16 +803,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       systemPromptParts.push(effectiveTool.systemAddendum);
     }
 
-    // Global Custom Training Instructions from Settings
-    const activeTrainingRules = customInstructions.filter(
-      (item) => item.enabled && item.text.trim().length > 0
-    );
-    if (activeTrainingRules.length > 0) {
-      systemPromptParts.push(
-        `GLOBAL CUSTOM TRAINING INSTRUCTIONS (Always obey):\n${activeTrainingRules
-          .map((item, i) => `${i + 1}. [${item.title}]: ${item.text}`)
-          .join('\n')}`
-      );
+    // Global Cross-Chat Trained Instructions & Settings Rules (always read latest store state)
+    const latestTrainingRules = useWorkspaceStore.getState().customInstructions;
+    const globalTrainingBlock = buildGlobalTrainingPromptBlock(latestTrainingRules);
+    if (globalTrainingBlock) {
+      systemPromptParts.push(globalTrainingBlock);
     }
 
     if (activeChat.generationParams?.customSystemInstructions?.trim()) {
@@ -888,6 +887,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             }),
             { skipPersist: true }
           );
+        },
+        onModelAdopted: (providerId, newModel) => {
+          adoptWorkingModel(providerId, newModel);
         },
         onToken: (chunk, activeProvider, activeModel) => {
           accumulated += chunk;
@@ -1047,12 +1049,20 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       updateChatToolMode(activeChat.id, resolvedToolMode);
     }
 
+    const learnedChanges = text
+      ? learnInstructionsFromChat(text, {
+          chatId: activeChat.id,
+          chatTitle: activeChat.title,
+        })
+      : [];
+
     const userMessage: ChatMessage = {
       id: `msg-${Date.now()}-u`,
       role: 'user',
       content: text || 'Please analyze the attached file(s).',
       createdAt: Date.now(),
       attachments: pendingAttachments.length > 0 ? [...pendingAttachments] : undefined,
+      learnedMemoryChanges: learnedChanges.length > 0 ? learnedChanges : undefined,
     };
 
     const historyForModel = [...activeChat.messages, userMessage];
@@ -1387,6 +1397,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       className={`flex flex-col min-w-0 max-w-full ${isUser ? 'items-end' : 'items-start'}`}
                     >
                       {isUser ? (
+                        <>
                         <div className="max-w-[92%] sm:max-w-[85%] rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-800/80 px-3.5 py-2.5 sm:px-4 sm:py-3 text-[14px] sm:text-[15px] leading-relaxed text-zinc-900 dark:text-zinc-100 space-y-2.5 break-words overflow-hidden">
                           {msg.attachments && msg.attachments.length > 0 && (
                             <div className="flex flex-wrap gap-2">
@@ -1429,12 +1440,61 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                           )}
                           <p className="whitespace-pre-wrap break-words">{msg.content}</p>
                         </div>
+                        {msg.learnedMemoryChanges && msg.learnedMemoryChanges.length > 0 && (
+                          <div className="mt-1.5 flex max-w-[92%] sm:max-w-[85%] flex-wrap items-center justify-end gap-2 text-[11px] text-blue-700 dark:text-blue-300">
+                            <span className="inline-flex items-center gap-1 rounded-lg border border-blue-200 dark:border-blue-900/60 bg-blue-50/80 dark:bg-blue-950/30 px-2.5 py-1">
+                              <Brain className="h-3 w-3 shrink-0" />
+                              <span>
+                                {msg.learnedMemoryChanges[0].action === 'removed'
+                                  ? `Removed rule: ${msg.learnedMemoryChanges[0].title}`
+                                  : `Adopted across all chats: ${msg.learnedMemoryChanges
+                                      .map((c) => c.title)
+                                      .join(', ')}`}
+                              </span>
+                            </span>
+                            {msg.learnedMemoryChanges.some((c) => c.action === 'added') && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  for (const ch of msg.learnedMemoryChanges ?? []) {
+                                    if (ch.action === 'added') {
+                                      deleteCustomInstruction(ch.id);
+                                    }
+                                  }
+                                  updateMessageContent(activeChat.id, msg.id, (prev) => ({
+                                    ...prev,
+                                    learnedMemoryChanges: undefined,
+                                  }));
+                                }}
+                                className="font-medium text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 underline"
+                              >
+                                Undo
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setSettingsModalOpen(true, 'instructions')}
+                              className="font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                            >
+                              Manage
+                            </button>
+                          </div>
+                        )}
+                      </>
                       ) : (
                         <div className="w-full min-w-0 max-w-full space-y-2.5">
                           {/* Model indicator, Telemetry & Failover badge */}
                           <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
-                            <span className="font-semibold text-zinc-900 dark:text-zinc-100">
-                              Nou AI
+                            <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-900 dark:text-zinc-100">
+                              <span className="inline-flex h-5 w-6 items-center justify-center overflow-hidden rounded-md bg-white ring-1 ring-zinc-200/80 dark:ring-zinc-700/80 shrink-0">
+                                <img
+                                  src="./assets/aistudio/image_f2e4ccca.png"
+                                  alt=""
+                                  aria-hidden="true"
+                                  className="h-full w-full object-contain object-top scale-[1.03]"
+                                />
+                              </span>
+                              <span>Nou AI</span>
                             </span>
                             {msg.providerUsed && msg.modelUsed && (
                               <>
@@ -2296,7 +2356,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     </label>
                     <select
                       id="model-mode-select"
-                      value={activeChat.selectedMode}
+                      value={
+                        availableModelChoices.some((c) => c.value === activeChat.selectedMode)
+                          ? activeChat.selectedMode
+                          : 'auto'
+                      }
                       onChange={(e) => updateChatMode(activeChat.id, e.target.value)}
                       className="h-8 min-w-0 flex-1 sm:flex-initial sm:max-w-[210px] rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2 sm:px-2.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-2 focus:ring-blue-600"
                     >

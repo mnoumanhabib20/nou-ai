@@ -58,9 +58,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const disconnectIntegration = useWorkspaceStore((s) => s.disconnectIntegration);
 
   const customInstructions = useWorkspaceStore((s) => s.customInstructions);
+  const autoLearnInstructions = useWorkspaceStore((s) => s.autoLearnInstructions);
   const addCustomInstruction = useWorkspaceStore((s) => s.addCustomInstruction);
   const toggleCustomInstruction = useWorkspaceStore((s) => s.toggleCustomInstruction);
   const deleteCustomInstruction = useWorkspaceStore((s) => s.deleteCustomInstruction);
+  const setAutoLearnInstructions = useWorkspaceStore((s) => s.setAutoLearnInstructions);
+  const clearAutoLearnedInstructions = useWorkspaceStore((s) => s.clearAutoLearnedInstructions);
 
   const storedKeys = useWorkspaceStore((s) => s.storedKeys);
   const decryptedKeys = useWorkspaceStore((s) => s.decryptedKeys);
@@ -597,13 +600,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           {settingsTab === 'instructions' && (
             <div className="space-y-6">
-              <div>
-                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                  Assistant Training Instructions
-                </h3>
-                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-                  Add persistent rules, tone guidelines, or domain knowledge. Enabled instructions are automatically applied across every conversation.
-                </p>
+              <div className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/40 dark:bg-blue-950/15 p-4">
+                <div className="min-w-0 flex-1">
+                  <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                    Cross-Chat Training & Instructions
+                  </h3>
+                  <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5">
+                    Instructions you give in any chat (e.g. &ldquo;Always reply in Roman Urdu&rdquo;, &ldquo;Keep answers concise&rdquo;, &ldquo;Remember I study CS&rdquo;) are automatically learned and adopted across every conversation.
+                  </p>
+                </div>
+
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-zinc-800 dark:text-zinc-200 shrink-0 cursor-pointer">
+                  <span>Auto-learn from chats</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoLearnInstructions}
+                    aria-label="Toggle auto-learn instructions from chats"
+                    onClick={() => setAutoLearnInstructions(!autoLearnInstructions)}
+                    className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
+                      autoLearnInstructions
+                        ? 'bg-blue-600'
+                        : 'bg-zinc-300 dark:bg-zinc-700'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                        autoLearnInstructions ? 'translate-x-4.5' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </label>
               </div>
 
               <form
@@ -657,13 +684,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </form>
 
               <div className="space-y-2.5">
-                <div className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
-                  Saved Instructions ({customInstructions.length})
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                    Saved &amp; Learned Instructions ({customInstructions.length})
+                  </div>
+                  {customInstructions.some((item) => item.source === 'auto-chat') && (
+                    <button
+                      type="button"
+                      onClick={() => clearAutoLearnedInstructions()}
+                      className="text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:underline"
+                    >
+                      Clear Auto-Learned
+                    </button>
+                  )}
                 </div>
 
                 {customInstructions.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 p-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
-                    No training instructions added yet. Add your first instruction above to customize how Nou AI thinks and responds.
+                    No training instructions added yet. Give any standing instruction in chat or add one above to customize how Nou AI behaves across all chats.
                   </div>
                 ) : (
                   customInstructions.map((item) => (
@@ -676,7 +714,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       }`}
                     >
                       <div className="space-y-1 min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
                             {item.title || 'Custom Rule'}
                           </span>
@@ -689,6 +727,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           >
                             {item.enabled ? 'Active' : 'Paused'}
                           </span>
+                          <span
+                            className={`text-[10px] font-medium px-1.5 py-0.5 rounded ${
+                              item.source === 'auto-chat'
+                                ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                                : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400'
+                            }`}
+                          >
+                            {item.source === 'auto-chat'
+                              ? `Learned from chat${
+                                  item.sourceChatTitle && item.sourceChatTitle !== 'New Conversation'
+                                    ? ` · ${item.sourceChatTitle.slice(0, 22)}`
+                                    : ''
+                                }`
+                              : 'Manual'}
+                          </span>
+                          {item.category && (
+                            <span className="text-[10px] text-zinc-500 dark:text-zinc-400">
+                              · {item.category}
+                            </span>
+                          )}
                         </div>
                         <p className="text-xs text-zinc-600 dark:text-zinc-300 whitespace-pre-wrap leading-relaxed">
                           {item.text}

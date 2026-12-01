@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { ArrowRight, HardDrive, Layers, ShieldCheck, Zap } from 'lucide-react';
+import firebaseConfig from '../../firebase-applet-config.json';
 
 interface SignInLandingProps {
   onGoogleSignIn: () => Promise<void>;
@@ -28,8 +29,12 @@ export const SignInLanding: React.FC<SignInLandingProps> = ({
       {/* Top Bar */}
       <header className="mx-auto flex w-full max-w-5xl items-center justify-between gap-8">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 font-semibold text-sm">
-            N
+          <div className="flex h-8 w-9 items-center justify-center overflow-hidden rounded-lg bg-white ring-1 ring-zinc-200/80 dark:ring-zinc-700/80 shrink-0">
+            <img
+              src="./assets/aistudio/image_f2e4ccca.png"
+              alt="Nou AI logo"
+              className="h-full w-full object-contain object-top scale-[1.03]"
+            />
           </div>
           <span className="text-lg font-semibold tracking-tight whitespace-nowrap shrink-0">
             Nou AI
@@ -66,16 +71,28 @@ export const SignInLanding: React.FC<SignInLandingProps> = ({
                 <p>{authError}</p>
                 {(authError.includes('403') ||
                   authError.includes('access_denied') ||
-                  authError.includes('Testing mode')) && (
+                  authError.includes('Testing mode') ||
+                  authError.includes('Authorized Domains')) && (
                   <div className="flex flex-wrap items-center gap-3 pt-1 text-xs">
-                    <a
-                      href="https://console.cloud.google.com/auth/audience?project=gen-lang-client-0817849236"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="font-semibold underline hover:text-rose-950 dark:hover:text-white"
-                    >
-                      Open Google Cloud Audience / Test Users
-                    </a>
+                    {authError.includes('Authorized Domains') ? (
+                      <a
+                        href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-semibold underline hover:text-rose-950 dark:hover:text-white"
+                      >
+                        Open Firebase Authorized Domains
+                      </a>
+                    ) : (
+                      <a
+                        href={`https://console.cloud.google.com/auth/audience?project=${firebaseConfig.projectId}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-semibold underline hover:text-rose-950 dark:hover:text-white"
+                      >
+                        Open Google Cloud Audience / Test Users
+                      </a>
+                    )}
                     <button
                       type="button"
                       onClick={onContinueAsGuest}

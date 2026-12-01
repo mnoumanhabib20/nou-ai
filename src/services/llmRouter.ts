@@ -16,6 +16,13 @@ import {
   shouldFailoverStatus,
 } from '../utils/contextGuard';
 import {
+  getFallbackModelsForProvider,
+  isModelUnavailableError,
+  rankAndFilterModels,
+  upgradeDeprecatedModel,
+  type ModelFamilyKind,
+} from '../utils/modelResolver';
+import {
   extractStreamPayloadError,
   parseSseJsonLine,
   sanitizeGeminiTurns,
@@ -45,6 +52,7 @@ export interface RouteStreamOptions {
   ) => void;
   onGroundingSources?: (sources: GroundingSource[]) => void;
   onFailover?: (notice: FailoverNotice) => void;
+  onModelAdopted?: (providerId: ProviderId | string, newModel: string) => void;
 }
 
 export interface RouteStreamResult {
@@ -61,6 +69,9 @@ interface CandidateEntry {
   providerId: ProviderId | string;
   providerLabel: string;
   model: string;
+  originalModel: string;
+  familyKind: ModelFamilyKind;
+  availableModels: string[];
   contextWindow: number;
   supportsVision: boolean;
   customEndpoint?: CustomEndpointConfig;
@@ -467,19 +478,7 @@ async function streamByokGemini(params: {
     }
   };
 
-  try {
-    return await runDirectStream(effectiveModel);
-  } catch (err: unknown) {
-    if (
-      !params.signal?.aborted &&
-      effectiveModel === 'gemini-3.1-flash-lite' &&
-      err instanceof ProviderHttpError &&
-      (err.status === 404 || err.status === 503 || err.status === 504)
-    ) {
-      return await runDirectStream('gemini-4-hydrogen');
-    }
-    throw err;
-  }
+  return await runDirectStream(effectiveModel);
 }
 
 async function streamOpenAiCompatible(params: {
@@ -785,10 +784,17 @@ async function readSseTextStream(
   return fullText;
 }
 
-/**
- * Resolves the ordered execution queue of (provider, model) candidates.
- * Strictly isolates Guest sessions from the owner's server Gemini key.
- */
+function inferCustomFamilyKind(ep: CustomEndpointConfig): ModelFamilyKind {
+  if (ep.protocol === 'gemini') return 'gemini';
+  if (ep.protocol === 'anthropic') return 'anthropic';
+  const combined = `${ep.sourceUrl} ${ep.resolvedBaseUrl} ${ep.name}`.toLowerCase();
+  if (combined.includes('openai.com')) return 'openai';
+  if (combined.includes('groq.com')) return 'groq';
+  if (combined.includes('openrouter.ai')) return 'openrouter';
+  if (combined.includes('deepseek.com')) return 'deepseek';
+  return 'openai-compatible';
+}
+
 function buildCandidateQueue(options: RouteStreamOptions): CandidateEntry[] {
   const needsVision = hasImageAttachments(options.messages);
   const queue: CandidateEntry[] = [];
@@ -809,13 +815,21 @@ function buildCandidateQueue(options: RouteStreamOptions): CandidateEntry[] {
       const ep = customList.find((c) => c.id === endpointId);
       const epKey = customKeys[endpointId]?.trim();
       if (ep && epKey) {
+        const familyKind = inferCustomFamilyKind(ep);
+        const rawModel = model || ep.defaultModel;
+        const resolvedModel = upgradeDeprecatedModel(familyKind, rawModel);
         queue.push({
           kind: 'custom',
           providerId: ep.id,
           providerLabel: ep.name,
-          model: model || ep.defaultModel,
+          model: resolvedModel,
+          originalModel: rawModel,
+          familyKind,
+          availableModels: ep.availableModels,
           contextWindow: ep.protocol === 'gemini' ? 1_000_000 : 128_000,
-          supportsVision: ep.protocol !== 'openai-compatible' || /vision|gpt-4o|gemini|claude/i.test(model || ep.defaultModel),
+          supportsVision:
+            ep.protocol !== 'openai-compatible' ||
+            /vision|gpt-4o|gemini|claude/i.test(resolvedModel),
           customEndpoint: ep,
           customApiKey: epKey,
         });
@@ -823,15 +837,19 @@ function buildCandidateQueue(options: RouteStreamOptions): CandidateEntry[] {
     } else {
       const [rawProvider, ...rest] = options.selectedMode.split(':');
       const provider = rawProvider as ProviderId;
-      const model = rest.join(':');
+      const rawModel = rest.join(':');
       if (PROVIDERS[provider] && canUseBuiltIn(provider)) {
-        const meta = getModelMetadata(provider, model);
+        const resolvedModel = upgradeDeprecatedModel(provider, rawModel);
+        const meta = getModelMetadata(provider, resolvedModel);
         if (!needsVision || meta.supportsVision) {
           queue.push({
             kind: 'builtin',
             providerId: provider,
             providerLabel: PROVIDERS[provider].shortName,
-            model,
+            model: resolvedModel,
+            originalModel: rawModel,
+            familyKind: provider,
+            availableModels: PROVIDERS[provider].availableModels.map((m) => m.id),
             contextWindow: meta.contextWindow,
             supportsVision: meta.supportsVision,
           });
@@ -843,7 +861,8 @@ function buildCandidateQueue(options: RouteStreamOptions): CandidateEntry[] {
   for (const provider of options.priorityOrder) {
     if (!canUseBuiltIn(provider)) continue;
     const config = PROVIDERS[provider];
-    let model = options.selectedModelsByProvider[provider] || config.defaultModel;
+    const rawModel = options.selectedModelsByProvider[provider] || config.defaultModel;
+    let model = upgradeDeprecatedModel(provider, rawModel);
     let meta = getModelMetadata(provider, model);
 
     if (needsVision && !meta.supportsVision) {
@@ -859,6 +878,9 @@ function buildCandidateQueue(options: RouteStreamOptions): CandidateEntry[] {
         providerId: provider,
         providerLabel: config.shortName,
         model,
+        originalModel: rawModel,
+        familyKind: provider,
+        availableModels: config.availableModels.map((m) => m.id),
         contextWindow: meta.contextWindow,
         supportsVision: meta.supportsVision,
       });
@@ -869,7 +891,9 @@ function buildCandidateQueue(options: RouteStreamOptions): CandidateEntry[] {
   for (const ep of customList) {
     const epKey = customKeys[ep.id]?.trim();
     if (!epKey) continue;
-    const model = ep.defaultModel;
+    const familyKind = inferCustomFamilyKind(ep);
+    const rawModel = ep.defaultModel;
+    const model = upgradeDeprecatedModel(familyKind, rawModel);
     const supportsVision =
       ep.protocol === 'gemini' ||
       ep.protocol === 'anthropic' ||
@@ -881,6 +905,9 @@ function buildCandidateQueue(options: RouteStreamOptions): CandidateEntry[] {
         providerId: ep.id,
         providerLabel: ep.name,
         model,
+        originalModel: rawModel,
+        familyKind,
+        availableModels: ep.availableModels,
         contextWindow: ep.protocol === 'gemini' ? 1_000_000 : 128_000,
         supportsVision,
         customEndpoint: ep,
@@ -892,9 +919,126 @@ function buildCandidateQueue(options: RouteStreamOptions): CandidateEntry[] {
   return queue;
 }
 
+async function executeCandidateModel(params: {
+  candidate: CandidateEntry;
+  modelName: string;
+  effectiveSystem: string;
+  messages: ChatMessage[];
+  options: RouteStreamOptions;
+  onChunk: (chunk: string) => void;
+  onGrounding: (sources: GroundingSource[]) => void;
+}): Promise<string> {
+  const { candidate, modelName, effectiveSystem, messages, options, onChunk, onGrounding } =
+    params;
+
+  if (candidate.kind === 'custom' && candidate.customEndpoint && candidate.customApiKey) {
+    const ep = candidate.customEndpoint;
+    if (ep.protocol === 'gemini') {
+      return await streamByokGemini({
+        apiKey: candidate.customApiKey,
+        baseUrl: ep.resolvedBaseUrl,
+        model: modelName,
+        systemPrompt: effectiveSystem,
+        messages,
+        temperature: options.temperature,
+        maxOutputTokens: options.maxOutputTokens,
+        thinkingLevel: options.thinkingLevel,
+        enableSearch: options.enableSearch,
+        signal: options.signal,
+        onChunk,
+        onGrounding,
+      });
+    }
+    if (ep.protocol === 'anthropic') {
+      return await streamAnthropic({
+        apiKey: candidate.customApiKey,
+        customBaseUrl: ep.resolvedBaseUrl,
+        model: modelName,
+        systemPrompt: effectiveSystem,
+        messages,
+        temperature: options.temperature,
+        maxOutputTokens: options.maxOutputTokens,
+        signal: options.signal,
+        onChunk,
+      });
+    }
+    return await streamOpenAiCompatible({
+      provider: 'custom',
+      customBaseUrl: ep.resolvedBaseUrl,
+      apiKey: candidate.customApiKey,
+      model: modelName,
+      systemPrompt: effectiveSystem,
+      messages,
+      supportsVision: candidate.supportsVision,
+      temperature: options.temperature,
+      maxOutputTokens: options.maxOutputTokens,
+      signal: options.signal,
+      onChunk,
+    });
+  }
+
+  if (candidate.providerId === 'gemini-server') {
+    return await streamServerGemini({
+      model: modelName,
+      systemPrompt: effectiveSystem,
+      messages,
+      temperature: options.temperature,
+      maxOutputTokens: options.maxOutputTokens,
+      thinkingLevel: options.thinkingLevel,
+      enableSearch: options.enableSearch,
+      signal: options.signal,
+      onChunk,
+      onGrounding,
+    });
+  }
+
+  if (candidate.providerId === 'gemini') {
+    return await streamByokGemini({
+      apiKey: options.decryptedKeys.gemini!,
+      model: modelName,
+      systemPrompt: effectiveSystem,
+      messages,
+      temperature: options.temperature,
+      maxOutputTokens: options.maxOutputTokens,
+      thinkingLevel: options.thinkingLevel,
+      enableSearch: options.enableSearch,
+      signal: options.signal,
+      onChunk,
+      onGrounding,
+    });
+  }
+
+  if (candidate.providerId === 'anthropic') {
+    return await streamAnthropic({
+      apiKey: options.decryptedKeys.anthropic!,
+      model: modelName,
+      systemPrompt: effectiveSystem,
+      messages,
+      temperature: options.temperature,
+      maxOutputTokens: options.maxOutputTokens,
+      signal: options.signal,
+      onChunk,
+    });
+  }
+
+  const pId = candidate.providerId as 'openai' | 'groq' | 'openrouter' | 'deepseek';
+  return await streamOpenAiCompatible({
+    provider: pId,
+    apiKey: options.decryptedKeys[pId]!,
+    model: modelName,
+    systemPrompt: effectiveSystem,
+    messages,
+    supportsVision: candidate.supportsVision,
+    temperature: options.temperature,
+    maxOutputTokens: options.maxOutputTokens,
+    signal: options.signal,
+    onChunk,
+  });
+}
+
 /**
- * Executes streaming LLM generation with transparent Context Window Guarding
- * and seamless auto-failover across both built-in and custom link-connected keys.
+ * Executes streaming LLM generation with transparent Context Window Guarding,
+ * intra-provider latest-model adoption, and seamless cross-provider auto-failover.
  */
 export async function streamWithAutoFailover(
   options: RouteStreamOptions
@@ -922,166 +1066,118 @@ export async function streamWithAutoFailover(
       ? `${options.systemPrompt}\n\n${guarded.summaryNote}`
       : options.systemPrompt;
 
-    let failoverNotice: FailoverNotice | undefined;
-    if (initialAttempt) {
-      failoverNotice = {
-        fromProvider: initialAttempt.provider,
-        fromModel: initialAttempt.model,
-        toProvider: candidate.providerId,
-        toModel: candidate.model,
-        reason: initialAttempt.reason,
-      };
-      options.onFailover?.(failoverNotice);
-    }
+    const triedModelsOnCandidate = new Set<string>();
+    const pendingModels: string[] = [candidate.model];
 
-    let streamedAnyToken = false;
-    let collectedGroundingSources: GroundingSource[] = [];
+    while (pendingModels.length > 0) {
+      const activeModel = pendingModels.shift()!;
+      if (triedModelsOnCandidate.has(activeModel)) continue;
+      triedModelsOnCandidate.add(activeModel);
 
-    try {
-      let fullText = '';
-      const onChunk = (chunk: string) => {
-        streamedAnyToken = true;
-        options.onToken(chunk, candidate.providerId, candidate.model, candidate.providerLabel);
-      };
-      const onGrounding = (sources: GroundingSource[]) => {
-        collectedGroundingSources = sources;
-        options.onGroundingSources?.(sources);
-      };
+      let failoverNotice: FailoverNotice | undefined;
+      if (initialAttempt) {
+        failoverNotice = {
+          fromProvider: initialAttempt.provider,
+          fromModel: initialAttempt.model,
+          toProvider: candidate.providerId,
+          toModel: activeModel,
+          reason: initialAttempt.reason,
+        };
+        options.onFailover?.(failoverNotice);
+      }
 
-      if (candidate.kind === 'custom' && candidate.customEndpoint && candidate.customApiKey) {
-        const ep = candidate.customEndpoint;
-        if (ep.protocol === 'gemini') {
-          fullText = await streamByokGemini({
-            apiKey: candidate.customApiKey,
-            baseUrl: ep.resolvedBaseUrl,
-            model: candidate.model,
-            systemPrompt: effectiveSystem,
-            messages: guarded.trimmedMessages,
-            temperature: options.temperature,
-            maxOutputTokens: options.maxOutputTokens,
-            thinkingLevel: options.thinkingLevel,
-            enableSearch: options.enableSearch,
-            signal: options.signal,
-            onChunk,
-            onGrounding,
-          });
-        } else if (ep.protocol === 'anthropic') {
-          fullText = await streamAnthropic({
-            apiKey: candidate.customApiKey,
-            customBaseUrl: ep.resolvedBaseUrl,
-            model: candidate.model,
-            systemPrompt: effectiveSystem,
-            messages: guarded.trimmedMessages,
-            temperature: options.temperature,
-            maxOutputTokens: options.maxOutputTokens,
-            signal: options.signal,
-            onChunk,
-          });
-        } else {
-          fullText = await streamOpenAiCompatible({
-            provider: 'custom',
-            customBaseUrl: ep.resolvedBaseUrl,
-            apiKey: candidate.customApiKey,
-            model: candidate.model,
-            systemPrompt: effectiveSystem,
-            messages: guarded.trimmedMessages,
-            supportsVision: candidate.supportsVision,
-            temperature: options.temperature,
-            maxOutputTokens: options.maxOutputTokens,
-            signal: options.signal,
-            onChunk,
-          });
+      let streamedAnyToken = false;
+      let collectedGroundingSources: GroundingSource[] = [];
+
+      try {
+        const fullText = await executeCandidateModel({
+          candidate,
+          modelName: activeModel,
+          effectiveSystem,
+          messages: guarded.trimmedMessages,
+          options,
+          onChunk: (chunk) => {
+            streamedAnyToken = true;
+            options.onToken(chunk, candidate.providerId, activeModel, candidate.providerLabel);
+          },
+          onGrounding: (sources) => {
+            collectedGroundingSources = sources;
+            options.onGroundingSources?.(sources);
+          },
+        });
+
+        if (activeModel !== candidate.originalModel) {
+          options.onModelAdopted?.(candidate.providerId, activeModel);
         }
-      } else if (candidate.providerId === 'gemini-server') {
-        fullText = await streamServerGemini({
-          model: candidate.model,
-          systemPrompt: effectiveSystem,
-          messages: guarded.trimmedMessages,
-          temperature: options.temperature,
-          maxOutputTokens: options.maxOutputTokens,
-          thinkingLevel: options.thinkingLevel,
-          enableSearch: options.enableSearch,
-          signal: options.signal,
-          onChunk,
-          onGrounding,
-        });
-      } else if (candidate.providerId === 'gemini') {
-        fullText = await streamByokGemini({
-          apiKey: options.decryptedKeys.gemini!,
-          model: candidate.model,
-          systemPrompt: effectiveSystem,
-          messages: guarded.trimmedMessages,
-          temperature: options.temperature,
-          maxOutputTokens: options.maxOutputTokens,
-          thinkingLevel: options.thinkingLevel,
-          enableSearch: options.enableSearch,
-          signal: options.signal,
-          onChunk,
-          onGrounding,
-        });
-      } else if (candidate.providerId === 'anthropic') {
-        fullText = await streamAnthropic({
-          apiKey: options.decryptedKeys.anthropic!,
-          model: candidate.model,
-          systemPrompt: effectiveSystem,
-          messages: guarded.trimmedMessages,
-          temperature: options.temperature,
-          maxOutputTokens: options.maxOutputTokens,
-          signal: options.signal,
-          onChunk,
-        });
-      } else {
-        const pId = candidate.providerId as 'openai' | 'groq' | 'openrouter' | 'deepseek';
-        fullText = await streamOpenAiCompatible({
-          provider: pId,
-          apiKey: options.decryptedKeys[pId]!,
-          model: candidate.model,
-          systemPrompt: effectiveSystem,
-          messages: guarded.trimmedMessages,
-          supportsVision: candidate.supportsVision,
-          temperature: options.temperature,
-          maxOutputTokens: options.maxOutputTokens,
-          signal: options.signal,
-          onChunk,
-        });
-      }
 
-      return {
-        fullText,
-        providerUsed: candidate.providerId,
-        providerLabel: candidate.providerLabel,
-        modelUsed: candidate.model,
-        failoverNotice,
-        groundingSources:
-          collectedGroundingSources.length > 0 ? collectedGroundingSources : undefined,
-      };
-    } catch (err: unknown) {
-      if (options.signal?.aborted) {
-        throw err;
-      }
-
-      const status = err instanceof ProviderHttpError ? err.status : 0;
-      const message = err instanceof Error ? err.message : String(err);
-      lastError = err instanceof Error ? err : new Error(message);
-
-      const hasNextCandidate = i < queue.length - 1;
-      const canFailover =
-        !streamedAnyToken &&
-        hasNextCandidate &&
-        (shouldFailoverStatus(status, message) || candidate.providerId === 'gemini-server');
-
-      if (canFailover) {
-        if (!initialAttempt) {
-          initialAttempt = {
-            provider: candidate.providerId,
-            model: candidate.model,
-            reason: describeFailoverReason(candidate.providerLabel, status, message),
-          };
+        return {
+          fullText,
+          providerUsed: candidate.providerId,
+          providerLabel: candidate.providerLabel,
+          modelUsed: activeModel,
+          failoverNotice,
+          groundingSources:
+            collectedGroundingSources.length > 0 ? collectedGroundingSources : undefined,
+        };
+      } catch (err: unknown) {
+        if (options.signal?.aborted) {
+          throw err;
         }
-        continue;
-      }
 
-      throw lastError;
+        const status = err instanceof ProviderHttpError ? err.status : 0;
+        const message = err instanceof Error ? err.message : String(err);
+        lastError = err instanceof Error ? err : new Error(message);
+
+        const canRetrySameProviderModel =
+          !streamedAnyToken &&
+          (isModelUnavailableError(status, message) ||
+            ((candidate.familyKind === 'gemini' || candidate.familyKind === 'gemini-server') &&
+              (status === 404 || status === 503 || status === 504)));
+
+        if (canRetrySameProviderModel) {
+          const fallbackModels = getFallbackModelsForProvider(
+            candidate.familyKind,
+            activeModel,
+            candidate.availableModels,
+            message
+          ).filter((m) => !triedModelsOnCandidate.has(m));
+
+          if (fallbackModels.length > 0) {
+            if (!initialAttempt) {
+              initialAttempt = {
+                provider: candidate.providerId,
+                model: activeModel,
+                reason: describeFailoverReason(candidate.providerLabel, status, message),
+              };
+            }
+            for (const nextM of fallbackModels) {
+              if (!pendingModels.includes(nextM)) {
+                pendingModels.push(nextM);
+              }
+            }
+            continue;
+          }
+        }
+
+        const hasNextCandidate = i < queue.length - 1;
+        const canFailoverProvider =
+          !streamedAnyToken &&
+          hasNextCandidate &&
+          (shouldFailoverStatus(status, message) || candidate.providerId === 'gemini-server');
+
+        if (canFailoverProvider) {
+          if (!initialAttempt) {
+            initialAttempt = {
+              provider: candidate.providerId,
+              model: activeModel,
+              reason: describeFailoverReason(candidate.providerLabel, status, message),
+            };
+          }
+          break;
+        }
+
+        throw lastError;
+      }
     }
   }
 
@@ -1157,13 +1253,13 @@ export async function testProviderApiKey(
       const data = (await res.json()) as {
         models?: Array<{ name: string; supportedGenerationMethods?: string[] }>;
       };
-      const models = (data.models ?? [])
+      const rawModels = (data.models ?? [])
         .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
-        .map((m) => m.name.replace(/^models\//, ''))
-        .slice(0, 15);
+        .map((m) => m.name.replace(/^models\//, ''));
+      const models = rankAndFilterModels('gemini', rawModels).slice(0, 15);
       return {
         valid: true,
-        models,
+        models: models.length > 0 ? models : PROVIDERS.gemini.availableModels.map((m) => m.id),
         latencyMs: Math.round(performance.now() - start),
       };
     }
@@ -1194,7 +1290,10 @@ export async function testProviderApiKey(
         return { valid: false, models: [], error: `Anthropic returned HTTP ${res.status}` };
       }
       const data = (await res.json()) as { data?: Array<{ id: string }> };
-      const models = (data.data ?? []).map((m) => m.id).slice(0, 15);
+      const models = rankAndFilterModels(
+        'anthropic',
+        (data.data ?? []).map((m) => m.id)
+      ).slice(0, 15);
       return {
         valid: true,
         models: models.length > 0 ? models : PROVIDERS.anthropic.availableModels.map((m) => m.id),
@@ -1231,10 +1330,13 @@ export async function testProviderApiKey(
         return { valid: false, models: [], error: `Provider returned HTTP ${res.status}` };
       }
       const data = (await res.json()) as { data?: Array<{ id: string }> };
-      const models = (data.data ?? []).map((m) => m.id).slice(0, 20);
+      const models = rankAndFilterModels(
+        provider,
+        (data.data ?? []).map((m) => m.id)
+      ).slice(0, 20);
       return {
         valid: true,
-        models,
+        models: models.length > 0 ? models : PROVIDERS[provider].availableModels.map((m) => m.id),
         latencyMs: Math.round(performance.now() - start),
       };
     }
@@ -1280,13 +1382,16 @@ export async function testCustomEndpoint(params: {
       const data = (await res.json()) as {
         models?: Array<{ name: string; supportedGenerationMethods?: string[] }>;
       };
-      const models = (data.models ?? [])
+      const rawModels = (data.models ?? [])
         .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
-        .map((m) => m.name.replace(/^models\//, ''))
-        .slice(0, 20);
+        .map((m) => m.name.replace(/^models\//, ''));
+      const models = rankAndFilterModels('gemini', rawModels).slice(0, 20);
       return {
         valid: true,
-        models: models.length > 0 ? models : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+        models:
+          models.length > 0
+            ? models
+            : ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
         latencyMs: Math.round(performance.now() - start),
       };
     }
@@ -1321,7 +1426,10 @@ export async function testCustomEndpoint(params: {
         };
       }
       const data = (await res.json()) as { data?: Array<{ id: string }> };
-      const models = (data.data ?? []).map((m) => m.id).slice(0, 20);
+      const models = rankAndFilterModels(
+        'anthropic',
+        (data.data ?? []).map((m) => m.id)
+      ).slice(0, 20);
       return {
         valid: true,
         models:
@@ -1359,7 +1467,19 @@ export async function testCustomEndpoint(params: {
     }
 
     const data = (await res.json()) as { data?: Array<{ id: string }> };
-    const models = (data.data ?? []).map((m) => m.id).slice(0, 25);
+    const inferredKind: ModelFamilyKind = cleanBase.includes('openai.com')
+      ? 'openai'
+      : cleanBase.includes('groq.com')
+      ? 'groq'
+      : cleanBase.includes('openrouter.ai')
+      ? 'openrouter'
+      : cleanBase.includes('deepseek.com')
+      ? 'deepseek'
+      : 'openai-compatible';
+    const models = rankAndFilterModels(
+      inferredKind,
+      (data.data ?? []).map((m) => m.id)
+    ).slice(0, 25);
     return {
       valid: true,
       models,

@@ -1,4 +1,5 @@
 import type { ChatMessage, ProviderId } from '../types';
+import { isModelUnavailableError } from './modelResolver';
 
 export interface TokenCostSummary {
   inputTokens: number;
@@ -174,6 +175,9 @@ export function shouldFailoverStatus(status: number, errorMessage = ''): boolean
   if (status === 429 || status === 402 || status === 503 || status === 529) {
     return true;
   }
+  if (isModelUnavailableError(status, errorMessage)) {
+    return true;
+  }
   const normalized = errorMessage.toLowerCase();
   return (
     normalized.includes('rate limit') ||
@@ -194,6 +198,9 @@ export function describeFailoverReason(
   errorMessage = ''
 ): string {
   const lower = errorMessage.toLowerCase();
+  if (isModelUnavailableError(status, errorMessage)) {
+    return `${providerName} model unavailable`;
+  }
   if (status === 402 || lower.includes('credit') || lower.includes('insufficient')) {
     return `${providerName} credits exhausted`;
   }

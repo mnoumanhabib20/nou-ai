@@ -26,7 +26,17 @@ import type {
 } from '../types';
 import { detectArtifactsFromContent } from '../utils/artifactDetector';
 import { PROVIDER_FAILOVER_ORDER_DEFAULT } from '../utils/contextGuard';
+import {
+  applyCrossChatDirectives,
+  extractCrossChatInstructions,
+  type AppliedCrossChatMemoryChange,
+} from '../utils/crossChatMemory';
 import { decryptApiKey, encryptApiKey } from '../utils/cryptoVault';
+import {
+  rankAndFilterModels,
+  upgradeDeprecatedModel,
+  type ModelFamilyKind,
+} from '../utils/modelResolver';
 
 const STORAGE_KEYS = {
   CHATS: 'nou_ai_chats_v1',
@@ -36,6 +46,7 @@ const STORAGE_KEYS = {
   GUEST_MODE: 'nou_ai_guest_mode_v1',
   INTEGRATIONS: 'nou_ai_integrations_v1',
   CUSTOM_INSTRUCTIONS: 'nou_ai_custom_instructions_v1',
+  AUTO_LEARN_INSTRUCTIONS: 'nou_ai_auto_learn_instructions_v1',
   WORKSPACE_TOKEN_ALLOWANCE: 'nou_ai_ws_token_allowance_v1',
   WORKSPACE_TOKENS_USED: 'nou_ai_ws_tokens_used_v1',
 };
@@ -51,6 +62,8 @@ interface AccountKeyringPayload {
   customEndpoints: Record<string, CustomEndpointConfig>;
   selectedModelsByProvider: Partial<Record<ProviderId, string>>;
   pinProtected?: boolean;
+  customInstructions?: CustomInstructionItem[];
+  autoLearnInstructions?: boolean;
 }
 
 function safeReadJson<T>(key: string, fallback: T): T {
@@ -73,8 +86,50 @@ function safeWriteJson(key: string, value: unknown): void {
   }
 }
 
-function readVaultNamespace(namespace: string): AccountKeyringPayload {
+function inferCustomKind(ep: CustomEndpointConfig): ModelFamilyKind {
+  if (ep.protocol === 'gemini') return 'gemini';
+  if (ep.protocol === 'anthropic') return 'anthropic';
+  const combined = `${ep.sourceUrl} ${ep.resolvedBaseUrl} ${ep.name}`.toLowerCase();
+  if (combined.includes('openai.com')) return 'openai';
+  if (combined.includes('groq.com')) return 'groq';
+  if (combined.includes('openrouter.ai')) return 'openrouter';
+  if (combined.includes('deepseek.com')) return 'deepseek';
+  return 'openai-compatible';
+}
+
+function sanitizeVaultPayload(payload: AccountKeyringPayload): AccountKeyringPayload {
+  const nextSelectedModels: Partial<Record<ProviderId, string>> = {};
+  for (const [k, v] of Object.entries(payload.selectedModelsByProvider || {}) as Array<
+    [ProviderId, string | undefined]
+  >) {
+    if (v && PROVIDERS[k]) {
+      nextSelectedModels[k] = upgradeDeprecatedModel(k, v);
+    }
+  }
+
+  const nextCustomEndpoints: Record<string, CustomEndpointConfig> = {};
+  for (const [id, ep] of Object.entries(payload.customEndpoints || {})) {
+    if (!ep) continue;
+    const kind = inferCustomKind(ep);
+    const upgradedDefault = upgradeDeprecatedModel(kind, ep.defaultModel);
+    const rankedAvailable = rankAndFilterModels(kind, ep.availableModels || []);
+    nextCustomEndpoints[id] = {
+      ...ep,
+      defaultModel: upgradedDefault,
+      availableModels:
+        rankedAvailable.length > 0 ? rankedAvailable : [upgradedDefault],
+    };
+  }
+
   return {
+    ...payload,
+    selectedModelsByProvider: nextSelectedModels,
+    customEndpoints: nextCustomEndpoints,
+  };
+}
+
+function readVaultNamespace(namespace: string): AccountKeyringPayload {
+  return sanitizeVaultPayload({
     priorityOrder: safeReadJson<ProviderId[]>(
       vaultKey(namespace, 'priority'),
       PROVIDER_FAILOVER_ORDER_DEFAULT
@@ -92,7 +147,7 @@ function readVaultNamespace(namespace: string): AccountKeyringPayload {
       {}
     ),
     pinProtected: safeReadJson<boolean>(vaultKey(namespace, 'pin_enabled'), false),
-  };
+  });
 }
 
 function writeVaultNamespace(namespace: string, data: AccountKeyringPayload): void {
@@ -195,6 +250,7 @@ interface WorkspaceState {
   // Integrations & Persistent Training Instructions
   integrations: Record<IntegrationId, IntegrationState>;
   customInstructions: CustomInstructionItem[];
+  autoLearnInstructions: boolean;
 
   // Multi-Provider Keys, Custom Endpoints, Priority Queue & Token Accounting
   priorityOrder: ProviderId[];
@@ -239,6 +295,12 @@ interface WorkspaceState {
   addCustomInstruction: (text: string, title?: string) => void;
   toggleCustomInstruction: (id: string) => void;
   deleteCustomInstruction: (id: string) => void;
+  setAutoLearnInstructions: (enabled: boolean) => void;
+  learnInstructionsFromChat: (
+    userText: string,
+    meta: { chatId: string; chatTitle: string }
+  ) => AppliedCrossChatMemoryChange[];
+  clearAutoLearnedInstructions: () => void;
 
   createNewChat: (presetId?: string, toolMode?: ToolModeId) => string;
   selectChat: (chatId: string) => void;
@@ -277,6 +339,7 @@ interface WorkspaceState {
 
   setPriorityOrder: (order: ProviderId[]) => void;
   setSelectedModelForProvider: (provider: ProviderId, modelId: string) => void;
+  adoptWorkingModel: (providerOrCustomId: string, modelId: string) => void;
   setProviderTokenAllowance: (provider: ProviderId, allowance: number) => void;
   addTokensToProvider: (provider: ProviderId, extraTokens: number) => void;
   recordProviderTokenUsage: (providerOrCustomId: string, usedTokens: number) => void;
@@ -401,6 +464,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   customInstructions: safeReadJson<CustomInstructionItem[]>(
     STORAGE_KEYS.CUSTOM_INSTRUCTIONS,
     []
+  ),
+  autoLearnInstructions: safeReadJson<boolean>(
+    STORAGE_KEYS.AUTO_LEARN_INSTRUCTIONS,
+    true
   ),
 
   priorityOrder: initialVault.priorityOrder,
@@ -586,30 +653,67 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   addCustomInstruction: (text, title) => {
     const cleanText = text.trim();
     if (!cleanText) return;
+    const now = Date.now();
     const item: CustomInstructionItem = {
-      id: `inst-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: `inst-${now}-${Math.random().toString(36).slice(2, 6)}`,
       title: title?.trim() || cleanText.slice(0, 40),
       text: cleanText,
       enabled: true,
-      createdAt: Date.now(),
+      createdAt: now,
+      updatedAt: now,
+      source: 'manual',
     };
     const next = [item, ...get().customInstructions];
     safeWriteJson(STORAGE_KEYS.CUSTOM_INSTRUCTIONS, next);
     set({ customInstructions: next });
+    void get().syncAccountKeyringToDrive();
   },
 
   toggleCustomInstruction: (id) => {
     const next = get().customInstructions.map((item) =>
-      item.id === id ? { ...item, enabled: !item.enabled } : item
+      item.id === id ? { ...item, enabled: !item.enabled, updatedAt: Date.now() } : item
     );
     safeWriteJson(STORAGE_KEYS.CUSTOM_INSTRUCTIONS, next);
     set({ customInstructions: next });
+    void get().syncAccountKeyringToDrive();
   },
 
   deleteCustomInstruction: (id) => {
     const next = get().customInstructions.filter((item) => item.id !== id);
     safeWriteJson(STORAGE_KEYS.CUSTOM_INSTRUCTIONS, next);
     set({ customInstructions: next });
+    void get().syncAccountKeyringToDrive();
+  },
+
+  setAutoLearnInstructions: (enabled) => {
+    safeWriteJson(STORAGE_KEYS.AUTO_LEARN_INSTRUCTIONS, enabled);
+    set({ autoLearnInstructions: enabled });
+    void get().syncAccountKeyringToDrive();
+  },
+
+  learnInstructionsFromChat: (userText, meta) => {
+    if (!get().autoLearnInstructions) return [];
+    const extraction = extractCrossChatInstructions(userText);
+    if (extraction.directives.length === 0 && extraction.forgetQueries.length === 0) {
+      return [];
+    }
+    const { nextInstructions, changes } = applyCrossChatDirectives(
+      get().customInstructions,
+      extraction,
+      meta
+    );
+    if (changes.length === 0) return [];
+    safeWriteJson(STORAGE_KEYS.CUSTOM_INSTRUCTIONS, nextInstructions);
+    set({ customInstructions: nextInstructions });
+    void get().syncAccountKeyringToDrive();
+    return changes;
+  },
+
+  clearAutoLearnedInstructions: () => {
+    const next = get().customInstructions.filter((item) => item.source !== 'auto-chat');
+    safeWriteJson(STORAGE_KEYS.CUSTOM_INSTRUCTIONS, next);
+    set({ customInstructions: next });
+    void get().syncAccountKeyringToDrive();
   },
 
   createNewChat: (presetId = 'general', toolMode = 'general') => {
@@ -910,6 +1014,39 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({ selectedModelsByProvider: next });
     persistStateVault(get());
     void get().syncAccountKeyringToDrive();
+  },
+
+  adoptWorkingModel: (providerOrCustomId, modelId) => {
+    const cleanModel = modelId.trim();
+    if (!cleanModel) return;
+    const customEp = get().customEndpoints[providerOrCustomId];
+    if (customEp) {
+      if (customEp.defaultModel === cleanModel) return;
+      const nextAvailable = customEp.availableModels.includes(cleanModel)
+        ? customEp.availableModels
+        : [cleanModel, ...customEp.availableModels];
+      const nextCustom = {
+        ...get().customEndpoints,
+        [providerOrCustomId]: {
+          ...customEp,
+          defaultModel: cleanModel,
+          availableModels: nextAvailable,
+        },
+      };
+      set({ customEndpoints: nextCustom });
+      persistStateVault(get());
+      void get().syncAccountKeyringToDrive();
+      return;
+    }
+
+    const pid = providerOrCustomId as ProviderId;
+    if (PROVIDERS[pid]) {
+      if (get().selectedModelsByProvider[pid] === cleanModel) return;
+      const next = { ...get().selectedModelsByProvider, [pid]: cleanModel };
+      set({ selectedModelsByProvider: next });
+      persistStateVault(get());
+      void get().syncAccountKeyringToDrive();
+    }
   },
 
   setProviderTokenAllowance: (provider, allowance) => {
@@ -1304,6 +1441,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           storedKeys: get().storedKeys,
           customEndpoints: get().customEndpoints,
           selectedModelsByProvider: get().selectedModelsByProvider,
+          customInstructions: get().customInstructions,
+          autoLearnInstructions: get().autoLearnInstructions,
         },
       });
       set({ keyringSyncStatus: 'synced' });
@@ -1325,26 +1464,48 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         return;
       }
 
-      const mergedStoredKeys = {
-        ...remote.storedKeys,
-        ...get().storedKeys,
-      };
-      const mergedCustomEndpoints = {
-        ...(remote.customEndpoints || {}),
-        ...get().customEndpoints,
-      };
-      const mergedSelectedModels = {
-        ...(remote.selectedModelsByProvider || {}),
-        ...get().selectedModelsByProvider,
-      };
-      const mergedPriority =
-        remote.priorityOrder?.length ? remote.priorityOrder : get().priorityOrder;
+      const sanitizedMerged = sanitizeVaultPayload({
+        priorityOrder: remote.priorityOrder?.length ? remote.priorityOrder : get().priorityOrder,
+        storedKeys: {
+          ...remote.storedKeys,
+          ...get().storedKeys,
+        },
+        customEndpoints: {
+          ...(remote.customEndpoints || {}),
+          ...get().customEndpoints,
+        },
+        selectedModelsByProvider: {
+          ...(remote.selectedModelsByProvider || {}),
+          ...get().selectedModelsByProvider,
+        },
+      });
+      const mergedStoredKeys = sanitizedMerged.storedKeys;
+      const mergedCustomEndpoints = sanitizedMerged.customEndpoints;
+      const mergedSelectedModels = sanitizedMerged.selectedModelsByProvider;
+      const mergedPriority = sanitizedMerged.priorityOrder;
+
+      const localInstructions = get().customInstructions;
+      const remoteInstructions = remote.customInstructions || [];
+      const seenInstructionIds = new Set(localInstructions.map((i) => i.id));
+      const mergedInstructions = [
+        ...localInstructions,
+        ...remoteInstructions.filter((i) => !seenInstructionIds.has(i.id)),
+      ];
+      safeWriteJson(STORAGE_KEYS.CUSTOM_INSTRUCTIONS, mergedInstructions);
+
+      const mergedAutoLearn =
+        typeof remote.autoLearnInstructions === 'boolean'
+          ? remote.autoLearnInstructions
+          : get().autoLearnInstructions;
+      safeWriteJson(STORAGE_KEYS.AUTO_LEARN_INSTRUCTIONS, mergedAutoLearn);
 
       set({
         priorityOrder: mergedPriority,
         storedKeys: mergedStoredKeys,
         customEndpoints: mergedCustomEndpoints,
         selectedModelsByProvider: mergedSelectedModels,
+        customInstructions: mergedInstructions,
+        autoLearnInstructions: mergedAutoLearn,
         keyringSyncStatus: 'synced',
       });
       persistStateVault(get());

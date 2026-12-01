@@ -128,8 +128,12 @@ export const Sidebar: React.FC<SidebarProps> = ({ onGoogleSignIn, onSignOut }) =
       {/* Top Header */}
       <div className="flex items-center justify-between gap-2 px-3.5 pt-3.5 pb-2.5">
         <div className="flex items-center gap-2">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-zinc-900 dark:bg-zinc-100 text-xs font-semibold text-white dark:text-zinc-900">
-            N
+          <div className="flex h-7 w-8 items-center justify-center overflow-hidden rounded-lg bg-white ring-1 ring-zinc-200/80 dark:ring-zinc-700/80 shrink-0">
+            <img
+              src="./assets/aistudio/image_f2e4ccca.png"
+              alt="Nou AI logo"
+              className="h-full w-full object-contain object-top scale-[1.03]"
+            />
           </div>
           <span className="text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
             Nou AI

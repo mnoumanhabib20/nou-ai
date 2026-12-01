@@ -6,10 +6,12 @@ import {
   CheckCircle2,
   Cloud,
   Coins,
+  ExternalLink,
   Eye,
   EyeOff,
   Globe,
   GripVertical,
+  HelpCircle,
   KeyRound,
   Link2,
   Loader2,
@@ -28,7 +30,15 @@ import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import type { ProviderId } from '../types';
 import { calculateTokenBudget, formatCompactTokens } from '../utils/contextGuard';
 import { maskApiKey } from '../utils/cryptoVault';
-import { QUICK_PROVIDER_LINKS, resolveProviderLink } from '../utils/endpointResolver';
+import {
+  isDeprecatedGeminiModel,
+  upgradeDeprecatedModel,
+} from '../utils/modelResolver';
+import {
+  getProviderApiKeyGuide,
+  QUICK_PROVIDER_LINKS,
+  resolveProviderLink,
+} from '../utils/endpointResolver';
 
 interface ApiKeyManagerModalProps {
   isOpen: boolean;
@@ -77,6 +87,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const [linkModelOverride, setLinkModelOverride] = useState('');
   const [isTestingLink, setIsTestingLink] = useState(false);
   const [linkStatusMsg, setLinkStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [showApiKeyGuide, setShowApiKeyGuide] = useState(false);
   const [testingCustomId, setTestingCustomId] = useState<string | null>(null);
   const [customTestMsgs, setCustomTestMsgs] = useState<
     Record<string, { ok: boolean; text: string }>
@@ -94,6 +105,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
 
   const resolvedLink = useMemo(() => resolveProviderLink(linkUrl), [linkUrl]);
+  const apiKeyGuide = useMemo(() => getProviderApiKeyGuide(linkUrl), [linkUrl]);
 
   if (!isOpen) return null;
 
@@ -182,14 +194,27 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     setTestingCustomId(null);
 
     if (result.valid) {
+      const models =
+        result.models.length > 0 ? result.models : ep.availableModels;
+      const cleanedCurrent =
+        ep.protocol === 'gemini' && isDeprecatedGeminiModel(ep.defaultModel)
+          ? ''
+          : ep.defaultModel;
+      const chosenModel =
+        (cleanedCurrent && models.includes(cleanedCurrent) ? cleanedCurrent : '') ||
+        result.models[0] ||
+        upgradeDeprecatedModel(
+          ep.protocol === 'gemini' ? 'gemini' : 'openai-compatible',
+          ep.defaultModel
+        );
       await saveCustomEndpoint({
         id: ep.id,
         name: ep.name,
         sourceUrl: ep.sourceUrl,
         resolvedBaseUrl: ep.resolvedBaseUrl,
         protocol: ep.protocol,
-        defaultModel: ep.defaultModel || result.models[0],
-        availableModels: result.models.length > 0 ? result.models : ep.availableModels,
+        defaultModel: chosenModel,
+        availableModels: models,
         rawKey: key,
         isValid: true,
         latencyMs: result.latencyMs,
@@ -262,8 +287,15 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     setTestingProvider(null);
 
     if (result.valid) {
+      const currentSelected = selectedModelsByProvider[provider];
+      const nonDeprecatedCurrent =
+        currentSelected &&
+        !((provider === 'gemini' || provider === 'gemini-server') &&
+          isDeprecatedGeminiModel(currentSelected))
+          ? currentSelected
+          : '';
       const selectedModel =
-        selectedModelsByProvider[provider] ||
+        nonDeprecatedCurrent ||
         result.models[0] ||
         PROVIDERS[provider].defaultModel;
       await saveProviderKey(provider, rawKey, {
@@ -606,7 +638,46 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 >
                   <span>Save Key</span>
                 </button>
+                <button
+                  type="button"
+                  aria-expanded={showApiKeyGuide}
+                  onClick={() => setShowApiKeyGuide((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                    showApiKeyGuide
+                      ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                      : 'border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                  }`}
+                >
+                  <HelpCircle className="h-3.5 w-3.5" />
+                  <span>{showApiKeyGuide ? 'Hide Key Guide' : 'How to get API Key'}</span>
+                </button>
               </div>
+
+              {showApiKeyGuide && (
+                <div className="rounded-xl border border-blue-200/80 dark:border-blue-900/60 bg-white dark:bg-zinc-900/90 p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                      How to get your {apiKeyGuide.providerName} API Key
+                    </div>
+                    <a
+                      href={apiKeyGuide.keyPageUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-700 whitespace-nowrap"
+                    >
+                      <span>Open {apiKeyGuide.keyPageLabel}</span>
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+                  <ol className="list-decimal list-inside space-y-1 text-xs text-zinc-600 dark:text-zinc-300">
+                    {apiKeyGuide.steps.map((step, idx) => (
+                      <li key={idx} className="leading-relaxed">
+                        {step}
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              )}
 
               {linkStatusMsg && (
                 <div

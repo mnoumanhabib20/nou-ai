@@ -14,7 +14,7 @@ import {
   parseCsvToTable,
   parseMarkdownTables,
 } from './artifactDetector.ts';
-import { resolveProviderLink } from './endpointResolver.ts';
+import { getProviderApiKeyGuide, resolveProviderLink } from './endpointResolver.ts';
 import {
   detectQuizIntent,
   evaluateShortAnswer,
@@ -31,8 +31,20 @@ import {
   sanitizeGeminiTurns,
 } from './streamHelpers.ts';
 import { formatToolConnectionError } from './toolErrorHelpers.ts';
+import {
+  applyCrossChatDirectives,
+  buildGlobalTrainingPromptBlock,
+  extractCrossChatInstructions,
+} from './crossChatMemory.ts';
 import { exportWorkspaceBundleZip } from '../services/fileGenerator.ts';
-import type { ArtifactVersion, ChatMessage, ChatSession } from '../types/index.ts';
+import {
+  extractRecommendedModelFromError,
+  getFallbackModelsForProvider,
+  isModelUnavailableError,
+  rankAndFilterModels,
+  upgradeDeprecatedModel,
+} from './modelResolver.ts';
+import type { ArtifactVersion, ChatMessage, ChatSession, CustomInstructionItem } from '../types/index.ts';
 
 test('estimateTokens estimates ~4 chars per token', () => {
   assert.equal(estimateTokens(''), 0);
@@ -139,6 +151,21 @@ test('resolveProviderLink maps portal links like aistudio.google.com and blocks 
 
   const blockedMetadata = resolveProviderLink('https://169.254.169.254/latest');
   assert.equal(blockedMetadata.valid, false);
+});
+
+test('getProviderApiKeyGuide returns provider-specific key portal links and setup steps', () => {
+  const geminiGuide = getProviderApiKeyGuide('https://aistudio.google.com');
+  assert.equal(geminiGuide.providerName, 'Google AI Studio (Gemini)');
+  assert.equal(geminiGuide.keyPageUrl, 'https://aistudio.google.com/apikey');
+  assert.ok(geminiGuide.steps.length >= 3);
+
+  const openaiGuide = getProviderApiKeyGuide('https://api.openai.com/v1');
+  assert.equal(openaiGuide.providerName, 'OpenAI');
+  assert.equal(openaiGuide.keyPageUrl, 'https://platform.openai.com/api-keys');
+
+  const customGuide = getProviderApiKeyGuide('https://api.custom-llm.example/v1');
+  assert.equal(customGuide.keyPageUrl, 'https://api.custom-llm.example');
+  assert.ok(customGuide.steps.length >= 3);
 });
 
 test('quizParser detects MCQ & short-answer intent and defaults to 10 or honors custom counts', () => {
@@ -451,4 +478,87 @@ test('exportWorkspaceBundleZip bundles Chat_Transcript.pdf at root and organized
   assert.equal(quizJson.title, 'Quick Math Check');
   assert.equal(quizJson.userResults?.scorePercent, 100);
   assert.equal(quizJson.userResults?.correctCount, 1);
+});
+
+test('crossChatMemory extracts standing English & Roman Urdu rules, ignores normal questions, updates conflicting slots, and supports forget', () => {
+  // Normal questions and one-off tasks should NOT become global instructions
+  assert.equal(extractCrossChatInstructions('Why do objects always fall down?').directives.length, 0);
+  assert.equal(extractCrossChatInstructions('Create a React calculator app in HTML').directives.length, 0);
+
+  // Explicit and standing rules ARE extracted across chats
+  const extracted1 = extractCrossChatInstructions(
+    'From now on always reply in Roman Urdu. Never use emojis in your responses.'
+  );
+  assert.equal(extracted1.directives.length, 2);
+  assert.equal(extracted1.directives[0].category, 'Language');
+  assert.equal(extracted1.directives[0].slotKey, 'response-language');
+  assert.equal(extracted1.directives[1].slotKey, 'emoji-usage');
+
+  let rules: CustomInstructionItem[] = [];
+  const step1 = applyCrossChatDirectives(rules, extracted1, {
+    chatId: 'chat-1',
+    chatTitle: 'Physics Help',
+    now: 1000,
+  });
+  rules = step1.nextInstructions;
+  assert.equal(rules.length, 2);
+  assert.equal(step1.changes.filter((c) => c.action === 'added').length, 2);
+
+  // Changing language rule in another chat updates the language slot instead of duplicating
+  const extracted2 = extractCrossChatInstructions('In all chats, always respond in English.');
+  const step2 = applyCrossChatDirectives(rules, extracted2, {
+    chatId: 'chat-2',
+    chatTitle: 'Essay Chat',
+    now: 2000,
+  });
+  rules = step2.nextInstructions;
+  assert.equal(rules.length, 2);
+  assert.equal(step2.changes[0].action, 'updated');
+  assert.ok(rules.some((r) => r.text.includes('English')));
+
+  // Prompt block formats active rules for injection into every chat
+  const promptBlock = buildGlobalTrainingPromptBlock(rules);
+  assert.ok(promptBlock && promptBlock.includes('GLOBAL TRAINED INSTRUCTIONS'));
+  assert.ok(promptBlock.includes('English'));
+
+  // Forget command removes matching rule
+  const extracted3 = extractCrossChatInstructions('Forget the rule about emojis');
+  const step3 = applyCrossChatDirectives(rules, extracted3, {
+    chatId: 'chat-3',
+    chatTitle: 'Cleanup',
+    now: 3000,
+  });
+  assert.equal(step3.nextInstructions.length, 1);
+  assert.equal(step3.changes[0].action, 'removed');
+});
+
+test('modelResolver upgrades deprecated Gemini models, ranks latest models first, extracts error replacements, and builds intra-provider fallbacks', () => {
+  // Deprecated Gemini models auto-upgrade to latest equivalents
+  assert.equal(upgradeDeprecatedModel('gemini', 'models/gemini-2.5-flash'), 'gemini-3.8-flash');
+  assert.equal(upgradeDeprecatedModel('gemini-server', 'gemini-2.5-flash'), 'gemini-3.1-flash-lite');
+  assert.equal(upgradeDeprecatedModel('gemini', 'gemini-3.8-flash'), 'gemini-3.8-flash');
+
+  // Ranked model discovery strips non-chat/deprecated models and puts newest first
+  const ranked = rankAndFilterModels('gemini', [
+    'text-embedding-004',
+    'gemini-2.5-flash',
+    'gemini-2.0-flash-exp',
+    'gemini-3.1-flash-lite',
+    'gemini-3.8-flash',
+    'gemini-4-hydrogen',
+  ]);
+  assert.deepEqual(ranked, ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+
+  // Detects unavailable/deprecated error and extracts replacement model
+  const errMsg =
+    'This model models/gemini-2.5-flash is no longer available to new users. Please update your code to use models/gemini-3.8-flash for the latest features and improvements.';
+  assert.equal(isModelUnavailableError(404, errMsg), true);
+  assert.equal(shouldFailoverStatus(404, errMsg), true);
+  assert.equal(extractRecommendedModelFromError(errMsg), 'gemini-3.8-flash');
+
+  // Fallback chain puts recommended model first and excludes the failed model
+  const chain = getFallbackModelsForProvider('gemini', 'gemini-2.5-flash', [], errMsg);
+  assert.equal(chain[0], 'gemini-3.8-flash');
+  assert.ok(chain.includes('gemini-4-hydrogen'));
+  assert.ok(!chain.includes('gemini-2.5-flash'));
 });

@@ -24,7 +24,7 @@ const KNOWN_PORTALS: Array<{
     name: 'Google AI Studio (Gemini)',
     resolvedBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     protocol: 'gemini',
-    suggestedModel: 'gemini-3.1-flash-lite',
+    suggestedModel: 'gemini-3.8-flash',
   },
   {
     match: (h) => h.includes('openai.com'),
@@ -52,7 +52,7 @@ const KNOWN_PORTALS: Array<{
     name: 'OpenRouter',
     resolvedBaseUrl: 'https://openrouter.ai/api/v1',
     protocol: 'openai-compatible',
-    suggestedModel: 'google/gemini-2.5-flash',
+    suggestedModel: 'anthropic/claude-3.5-sonnet',
   },
   {
     match: (h) => h.includes('deepseek.com'),
@@ -228,3 +228,152 @@ export const QUICK_PROVIDER_LINKS = [
   { label: 'api.x.ai', url: 'https://api.x.ai/v1' },
   { label: 'openrouter.ai', url: 'https://openrouter.ai/api/v1' },
 ] as const;
+
+export interface ProviderApiKeyGuide {
+  providerName: string;
+  keyPageUrl: string;
+  keyPageLabel: string;
+  steps: string[];
+}
+
+export function getProviderApiKeyGuide(rawInput: string): ProviderApiKeyGuide {
+  const resolved = resolveProviderLink(rawInput);
+  const name = resolved.valid ? resolved.name : 'AI Provider';
+  const normalized = rawInput.toLowerCase();
+
+  if (
+    normalized.includes('aistudio.google.com') ||
+    normalized.includes('makersuite.google.com') ||
+    normalized.includes('generativelanguage.googleapis.com')
+  ) {
+    return {
+      providerName: 'Google AI Studio (Gemini)',
+      keyPageUrl: 'https://aistudio.google.com/apikey',
+      keyPageLabel: 'aistudio.google.com/apikey',
+      steps: [
+        'Open Google AI Studio and sign in with your Google account.',
+        'Click "Create API key" (select an existing Google Cloud project or create a new one).',
+        'Copy the generated key (starts with "AIza...").',
+        'Paste it into the API Key field above and click "Test & Connect Key".',
+      ],
+    };
+  }
+
+  if (normalized.includes('openai.com')) {
+    return {
+      providerName: 'OpenAI',
+      keyPageUrl: 'https://platform.openai.com/api-keys',
+      keyPageLabel: 'platform.openai.com/api-keys',
+      steps: [
+        'Sign in to OpenAI Platform and open Dashboard -> API keys.',
+        'Click "Create new secret key", give it a name, and copy the "sk-..." token right away.',
+        'Make sure billing/credits are active on your OpenAI API account.',
+        'Paste the key above and click "Test & Connect Key".',
+      ],
+    };
+  }
+
+  if (normalized.includes('anthropic.com')) {
+    return {
+      providerName: 'Anthropic (Claude)',
+      keyPageUrl: 'https://console.anthropic.com/settings/keys',
+      keyPageLabel: 'console.anthropic.com/settings/keys',
+      steps: [
+        'Sign in to the Anthropic Console and open Settings -> API Keys.',
+        'Click "Create Key", name your key, and copy the "sk-ant-..." value.',
+        'Confirm your Anthropic workspace has API credits available.',
+        'Paste the key above and click "Test & Connect Key".',
+      ],
+    };
+  }
+
+  if (normalized.includes('groq.com')) {
+    return {
+      providerName: 'Groq Cloud',
+      keyPageUrl: 'https://console.groq.com/keys',
+      keyPageLabel: 'console.groq.com/keys',
+      steps: [
+        'Sign in to Groq Console and navigate to API Keys.',
+        'Click "Create API Key", enter a label, and copy the "gsk_..." token.',
+        'Paste the key into the API Key box above and click "Test & Connect Key".',
+      ],
+    };
+  }
+
+  if (normalized.includes('mistral.ai')) {
+    return {
+      providerName: 'Mistral AI',
+      keyPageUrl: 'https://console.mistral.ai/api-keys',
+      keyPageLabel: 'console.mistral.ai/api-keys',
+      steps: [
+        'Sign in to La Plateforme (console.mistral.ai) and go to API Keys.',
+        'Click "Create new key", copy the secret key immediately.',
+        'Paste the key above and click "Test & Connect Key".',
+      ],
+    };
+  }
+
+  if (normalized.includes('together.xyz') || normalized.includes('together.ai')) {
+    return {
+      providerName: 'Together AI',
+      keyPageUrl: 'https://api.together.xyz/settings/api-keys',
+      keyPageLabel: 'api.together.xyz/settings/api-keys',
+      steps: [
+        'Sign in to Together AI and open Settings -> API Keys.',
+        'Copy your existing key or generate a new API key.',
+        'Paste it above and click "Test & Connect Key".',
+      ],
+    };
+  }
+
+  if (normalized.includes('x.ai')) {
+    return {
+      providerName: 'xAI (Grok)',
+      keyPageUrl: 'https://console.x.ai',
+      keyPageLabel: 'console.x.ai',
+      steps: [
+        'Sign in to the xAI Console and select API Keys from the menu.',
+        'Create a new API key with chat permissions and copy it.',
+        'Paste the key above and click "Test & Connect Key".',
+      ],
+    };
+  }
+
+  if (normalized.includes('openrouter.ai')) {
+    return {
+      providerName: 'OpenRouter',
+      keyPageUrl: 'https://openrouter.ai/keys',
+      keyPageLabel: 'openrouter.ai/keys',
+      steps: [
+        'Sign in to OpenRouter and open Keys.',
+        'Click "Create Key", give it a name (and optional credit limit), and copy the "sk-or-..." key.',
+        'Paste it above and click "Test & Connect Key".',
+      ],
+    };
+  }
+
+  if (normalized.includes('deepseek.com')) {
+    return {
+      providerName: 'DeepSeek',
+      keyPageUrl: 'https://platform.deepseek.com/api_keys',
+      keyPageLabel: 'platform.deepseek.com/api_keys',
+      steps: [
+        'Sign in to DeepSeek Platform and open API keys.',
+        'Click "Create new API key" and copy the generated key.',
+        'Paste it above and click "Test & Connect Key".',
+      ],
+    };
+  }
+
+  const fallbackPortal = resolved.valid ? new URL(resolved.resolvedBaseUrl).origin : 'https://aistudio.google.com/apikey';
+  return {
+    providerName: name,
+    keyPageUrl: fallbackPortal,
+    keyPageLabel: fallbackPortal.replace(/^https?:\/\//, ''),
+    steps: [
+      `Open ${name}'s developer dashboard or account settings and sign in.`,
+      'Go to the API Keys or Developer Tokens section and generate a new secret key.',
+      'Copy the API key, paste it into the API Key field above, and click "Test & Connect Key".',
+    ],
+  };
+}

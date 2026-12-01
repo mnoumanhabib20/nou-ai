@@ -53,6 +53,12 @@ export interface CustomInstructionItem {
   text: string;
   enabled: boolean;
   createdAt: number;
+  updatedAt?: number;
+  source?: 'manual' | 'auto-chat';
+  category?: string;
+  slotKey?: string;
+  sourceChatId?: string;
+  sourceChatTitle?: string;
 }
 
 export interface GroundingSource {
@@ -222,6 +228,12 @@ export interface ChatMessage {
     outputTokens: number;
     estimatedCostUsd: number;
   };
+  learnedMemoryChanges?: Array<{
+    id: string;
+    title: string;
+    text: string;
+    action: 'added' | 'updated' | 'removed';
+  }>;
   isError?: boolean;
 }
 
