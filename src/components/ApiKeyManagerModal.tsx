@@ -150,6 +150,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       resolvedBaseUrl: resolvedLink.resolvedBaseUrl,
       protocol: resolvedLink.protocol,
       apiKey: cleanKey,
+      model: initialModel,
     });
     setIsTestingLink(false);
 
@@ -190,6 +191,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       resolvedBaseUrl: ep.resolvedBaseUrl,
       protocol: ep.protocol,
       apiKey: key,
+      model: ep.defaultModel,
     });
     setTestingCustomId(null);
 

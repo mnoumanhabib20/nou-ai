@@ -23,6 +23,13 @@ import {
   type ModelFamilyKind,
 } from '../utils/modelResolver';
 import {
+  buildEndpointUrl,
+  extractUpstreamErrorMessage,
+  normalizeEndpointBaseUrl,
+  shouldFallbackFromStaticProxy,
+  shouldProbeChatCompletionFallback,
+} from '../utils/endpointResolver';
+import {
   extractStreamPayloadError,
   parseSseJsonLine,
   sanitizeGeminiTurns,
@@ -173,8 +180,9 @@ async function fetchWithStaticFallback(
       signal: directInit.signal,
     });
     const ct = res.headers.get('content-type') || '';
-    // Static hosts (GitHub Pages / web file managers) return 404 HTML for /api/*
-    if (res.status === 404 || ct.includes('text/html')) {
+    const hasProxyMarker = Boolean(res.headers.get('x-nou-proxy'));
+    // Static hosts (GitHub Pages / CDNs / web file managers) return 404, 405, or HTML for POST /api/*
+    if (shouldFallbackFromStaticProxy(res.status, ct, hasProxyMarker)) {
       return fetch(directUrl, directInit);
     }
     return res;
@@ -541,18 +549,17 @@ async function streamOpenAiCompatible(params: {
   if (typeof params.maxOutputTokens === 'number') requestBody.max_tokens = params.maxOutputTokens;
 
   const isCustom = Boolean(params.customBaseUrl);
-  const directBase = (params.customBaseUrl || DIRECT_PROVIDER_BASES[params.provider] || '').replace(
-    /\/+$/,
-    ''
+  const directBase = normalizeEndpointBaseUrl(
+    params.customBaseUrl || DIRECT_PROVIDER_BASES[params.provider] || ''
   );
   const attempt = createAttemptSignal(params.signal);
   try {
     const res = await fetchWithStaticFallback(
       isCustom ? '/api/llm/custom-proxy' : '/api/llm/proxy',
-      `${directBase}/chat/completions`,
+      buildEndpointUrl(directBase, '/chat/completions'),
       isCustom
         ? {
-            baseUrl: params.customBaseUrl,
+            baseUrl: directBase,
             endpointPath: '/chat/completions',
             method: 'POST',
             headers,
@@ -650,6 +657,9 @@ async function streamAnthropic(params: {
     .filter((m): m is { role: string; content: string | Array<Record<string, unknown>> } => m !== null);
 
   const isCustom = Boolean(params.customBaseUrl);
+  const directBase = normalizeEndpointBaseUrl(
+    params.customBaseUrl || DIRECT_PROVIDER_BASES.anthropic
+  );
   const requestBody: Record<string, unknown> = {
     model: params.model,
     max_tokens: params.maxOutputTokens ?? 4096,
@@ -661,34 +671,39 @@ async function streamAnthropic(params: {
 
   const attempt = createAttemptSignal(params.signal);
   try {
-    const res = await fetch(isCustom ? '/api/llm/custom-proxy' : '/api/llm/proxy', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(
-        isCustom
-          ? {
-              baseUrl: params.customBaseUrl,
-              endpointPath: '/messages',
-              method: 'POST',
-              headers: {
-                'x-api-key': params.apiKey,
-                'anthropic-version': '2023-06-01',
-              },
-              body: requestBody,
-            }
-          : {
-              provider: 'anthropic',
-              endpointPath: '/messages',
-              method: 'POST',
-              headers: {
-                'x-api-key': params.apiKey,
-                'anthropic-version': '2023-06-01',
-              },
-              body: requestBody,
-            }
-      ),
-      signal: attempt.signal,
-    });
+    const anthropicHeaders = {
+      'x-api-key': params.apiKey,
+      'anthropic-version': '2023-06-01',
+    };
+    const res = await fetchWithStaticFallback(
+      isCustom ? '/api/llm/custom-proxy' : '/api/llm/proxy',
+      buildEndpointUrl(directBase, '/messages'),
+      isCustom
+        ? {
+            baseUrl: directBase,
+            endpointPath: '/messages',
+            method: 'POST',
+            headers: anthropicHeaders,
+            body: requestBody,
+          }
+        : {
+            provider: 'anthropic',
+            endpointPath: '/messages',
+            method: 'POST',
+            headers: anthropicHeaders,
+            body: requestBody,
+          },
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...anthropicHeaders,
+          'anthropic-dangerous-direct-browser-access': 'true',
+        },
+        body: JSON.stringify(requestBody),
+        signal: attempt.signal,
+      }
+    );
 
     if (!res.ok) {
       const errText = await res.text().catch(() => res.statusText);
@@ -1287,7 +1302,12 @@ export async function testProviderApiKey(
         }
       );
       if (!res.ok) {
-        return { valid: false, models: [], error: `Anthropic returned HTTP ${res.status}` };
+        const errText = await res.text().catch(() => '');
+        return {
+          valid: false,
+          models: [],
+          error: extractUpstreamErrorMessage(errText, res.status, 'Anthropic'),
+        };
       }
       const data = (await res.json()) as { data?: Array<{ id: string }> };
       const models = rankAndFilterModels(
@@ -1308,26 +1328,82 @@ export async function testProviderApiKey(
       provider === 'deepseek'
     ) {
       const directBase = DIRECT_PROVIDER_BASES[provider];
+      const authHeaders: Record<string, string> = {
+        Authorization: `Bearer ${trimmedKey}`,
+      };
+      if (provider === 'openrouter' && typeof window !== 'undefined') {
+        authHeaders['HTTP-Referer'] = window.location.origin;
+        authHeaders['X-Title'] = 'Nou AI';
+      }
+
       const res = await fetchWithStaticFallback(
         '/api/llm/proxy',
-        `${directBase}/models`,
+        buildEndpointUrl(directBase, '/models'),
         {
           provider,
           endpointPath: '/models',
           method: 'GET',
-          headers: {
-            Authorization: `Bearer ${trimmedKey}`,
-          },
+          headers: authHeaders,
         },
         {
           method: 'GET',
-          headers: {
-            Authorization: `Bearer ${trimmedKey}`,
-          },
+          headers: authHeaders,
         }
       );
+
+      if (!res.ok && shouldProbeChatCompletionFallback(res.status)) {
+        const probeModel = PROVIDERS[provider].defaultModel;
+        const probeBody = {
+          model: probeModel,
+          messages: [{ role: 'user', content: 'hi' }],
+          max_tokens: 1,
+          stream: false,
+        };
+        const chatRes = await fetchWithStaticFallback(
+          '/api/llm/proxy',
+          buildEndpointUrl(directBase, '/chat/completions'),
+          {
+            provider,
+            endpointPath: '/chat/completions',
+            method: 'POST',
+            headers: authHeaders,
+            body: probeBody,
+          },
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...authHeaders,
+            },
+            body: JSON.stringify(probeBody),
+          }
+        );
+        if (chatRes.ok) {
+          return {
+            valid: true,
+            models: PROVIDERS[provider].availableModels.map((m) => m.id),
+            latencyMs: Math.round(performance.now() - start),
+          };
+        }
+        const chatErrText = await chatRes.text().catch(() => '');
+        return {
+          valid: false,
+          models: [],
+          error: extractUpstreamErrorMessage(
+            chatErrText,
+            chatRes.status,
+            PROVIDERS[provider].shortName
+          ),
+        };
+      }
+
       if (!res.ok) {
-        return { valid: false, models: [], error: `Provider returned HTTP ${res.status}` };
+        const errText = await res.text().catch(() => '');
+        return {
+          valid: false,
+          models: [],
+          error: extractUpstreamErrorMessage(errText, res.status, PROVIDERS[provider].shortName),
+        };
       }
       const data = (await res.json()) as { data?: Array<{ id: string }> };
       const models = rankAndFilterModels(
@@ -1359,6 +1435,7 @@ export async function testCustomEndpoint(params: {
   resolvedBaseUrl: string;
   protocol: EndpointProtocol;
   apiKey: string;
+  model?: string;
 }): Promise<{ valid: boolean; models: string[]; latencyMs?: number; error?: string }> {
   const start = performance.now();
   const trimmedKey = params.apiKey.trim();
@@ -1367,16 +1444,21 @@ export async function testCustomEndpoint(params: {
   }
 
   try {
-    const cleanBase = params.resolvedBaseUrl.replace(/\/+$/, '');
+    const cleanBase = normalizeEndpointBaseUrl(params.resolvedBaseUrl);
+    if (!cleanBase) {
+      return { valid: false, models: [], error: 'Provider base URL cannot be empty.' };
+    }
+
     if (params.protocol === 'gemini') {
       const res = await fetch(
-        `${cleanBase}/models?key=${encodeURIComponent(trimmedKey)}`
+        `${buildEndpointUrl(cleanBase, '/models')}?key=${encodeURIComponent(trimmedKey)}`
       );
       if (!res.ok) {
+        const errText = await res.text().catch(() => '');
         return {
           valid: false,
           models: [],
-          error: `Endpoint returned HTTP ${res.status}. Verify your Google AI Studio key.`,
+          error: extractUpstreamErrorMessage(errText, res.status, 'Gemini'),
         };
       }
       const data = (await res.json()) as {
@@ -1397,32 +1479,76 @@ export async function testCustomEndpoint(params: {
     }
 
     if (params.protocol === 'anthropic') {
+      const anthropicHeaders = {
+        'x-api-key': trimmedKey,
+        'anthropic-version': '2023-06-01',
+      };
       const res = await fetchWithStaticFallback(
         '/api/llm/custom-proxy',
-        `${cleanBase}/models`,
+        buildEndpointUrl(cleanBase, '/models'),
         {
           baseUrl: cleanBase,
           endpointPath: '/models',
           method: 'GET',
-          headers: {
-            'x-api-key': trimmedKey,
-            'anthropic-version': '2023-06-01',
-          },
+          headers: anthropicHeaders,
         },
         {
           method: 'GET',
           headers: {
-            'x-api-key': trimmedKey,
-            'anthropic-version': '2023-06-01',
+            ...anthropicHeaders,
             'anthropic-dangerous-direct-browser-access': 'true',
           },
         }
       );
-      if (!res.ok) {
+
+      if (!res.ok && shouldProbeChatCompletionFallback(res.status)) {
+        const probeModel = params.model?.trim() || 'claude-3-5-sonnet-latest';
+        const probeBody = {
+          model: probeModel,
+          max_tokens: 1,
+          messages: [{ role: 'user', content: 'hi' }],
+        };
+        const msgRes = await fetchWithStaticFallback(
+          '/api/llm/custom-proxy',
+          buildEndpointUrl(cleanBase, '/messages'),
+          {
+            baseUrl: cleanBase,
+            endpointPath: '/messages',
+            method: 'POST',
+            headers: anthropicHeaders,
+            body: probeBody,
+          },
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...anthropicHeaders,
+              'anthropic-dangerous-direct-browser-access': 'true',
+            },
+            body: JSON.stringify(probeBody),
+          }
+        );
+        if (msgRes.ok) {
+          return {
+            valid: true,
+            models: [probeModel, 'claude-3-5-haiku-latest'],
+            latencyMs: Math.round(performance.now() - start),
+          };
+        }
+        const msgErrText = await msgRes.text().catch(() => '');
         return {
           valid: false,
           models: [],
-          error: `Endpoint returned HTTP ${res.status}. Check API key.`,
+          error: extractUpstreamErrorMessage(msgErrText, msgRes.status, 'Anthropic'),
+        };
+      }
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        return {
+          valid: false,
+          models: [],
+          error: extractUpstreamErrorMessage(errText, res.status, 'Anthropic'),
         };
       }
       const data = (await res.json()) as { data?: Array<{ id: string }> };
@@ -1438,31 +1564,80 @@ export async function testCustomEndpoint(params: {
       };
     }
 
+    const authHeaders: Record<string, string> = {
+      Authorization: `Bearer ${trimmedKey}`,
+    };
+    if (cleanBase.includes('openrouter.ai') && typeof window !== 'undefined') {
+      authHeaders['HTTP-Referer'] = window.location.origin;
+      authHeaders['X-Title'] = 'Nou AI';
+    }
+
     const res = await fetchWithStaticFallback(
       '/api/llm/custom-proxy',
-      `${cleanBase}/models`,
+      buildEndpointUrl(cleanBase, '/models'),
       {
         baseUrl: cleanBase,
         endpointPath: '/models',
         method: 'GET',
-        headers: {
-          Authorization: `Bearer ${trimmedKey}`,
-        },
+        headers: authHeaders,
       },
       {
         method: 'GET',
-        headers: {
-          Authorization: `Bearer ${trimmedKey}`,
-        },
+        headers: authHeaders,
       }
     );
 
-    if (!res.ok) {
-      const errJson = await res.json().catch(() => null) as { error?: string } | null;
+    // If GET /models is rejected with 404/405/501 by a gateway/provider, probe POST /chat/completions
+    if (!res.ok && shouldProbeChatCompletionFallback(res.status)) {
+      const probeModel = params.model?.trim() || 'gpt-4o-mini';
+      const probeBody = {
+        model: probeModel,
+        messages: [{ role: 'user', content: 'hi' }],
+        max_tokens: 1,
+        stream: false,
+      };
+      const chatRes = await fetchWithStaticFallback(
+        '/api/llm/custom-proxy',
+        buildEndpointUrl(cleanBase, '/chat/completions'),
+        {
+          baseUrl: cleanBase,
+          endpointPath: '/chat/completions',
+          method: 'POST',
+          headers: authHeaders,
+          body: probeBody,
+        },
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders,
+          },
+          body: JSON.stringify(probeBody),
+        }
+      );
+
+      if (chatRes.ok) {
+        return {
+          valid: true,
+          models: [probeModel],
+          latencyMs: Math.round(performance.now() - start),
+        };
+      }
+
+      const chatErrText = await chatRes.text().catch(() => '');
       return {
         valid: false,
         models: [],
-        error: errJson?.error || `Provider returned HTTP ${res.status}. Verify link & key.`,
+        error: extractUpstreamErrorMessage(chatErrText, chatRes.status, 'Provider'),
+      };
+    }
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return {
+        valid: false,
+        models: [],
+        error: extractUpstreamErrorMessage(errText, res.status, 'Provider'),
       };
     }
 

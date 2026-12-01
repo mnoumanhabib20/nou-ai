@@ -137,6 +137,134 @@ function isBlockedPrivateHostname(hostname: string): boolean {
 }
 
 /**
+ * Normalizes an API base URL by trimming trailing slashes, stripping accidental
+ * action endpoints (/models, /chat/completions, /messages), and collapsing
+ * duplicate version segments (e.g. /v1/v1 -> /v1).
+ */
+export function normalizeEndpointBaseUrl(rawBaseUrl: string): string {
+  let clean = rawBaseUrl.trim().replace(/\/+$/, '');
+  if (!clean) return '';
+
+  // Strip accidental trailing action paths if a user pasted a full endpoint URL
+  clean = clean.replace(
+    /\/(?:chat\/completions|completions|models|messages)(?:\/)?$/i,
+    ''
+  );
+  clean = clean.replace(/\/+$/, '');
+
+  // Collapse accidental duplicate version segments like /v1/v1 or /v1beta/v1beta
+  clean = clean.replace(/(\/v\d+(?:beta|alpha)?)\1+$/i, '$1');
+
+  return clean;
+}
+
+/**
+ * Safely joins a normalized API base URL and an endpoint path (such as /models
+ * or /chat/completions) without creating duplicate slashes or duplicate /v1 segments.
+ */
+export function buildEndpointUrl(baseUrl: string, endpointPath: string): string {
+  const cleanBase = normalizeEndpointBaseUrl(baseUrl);
+  let cleanPath = endpointPath.trim();
+  if (!cleanPath.startsWith('/')) {
+    cleanPath = `/${cleanPath}`;
+  }
+  cleanPath = cleanPath.replace(/\/{2,}/g, '/');
+
+  if (/\/v1$/i.test(cleanBase) && /^\/v1\//i.test(cleanPath)) {
+    cleanPath = cleanPath.slice(3);
+  }
+  return `${cleanBase}${cleanPath}`;
+}
+
+/**
+ * Determines whether a frontend proxy call (/api/llm/proxy or /api/llm/custom-proxy)
+ * was rejected by a static host / CDN (GitHub Pages, Nginx, file managers) rather than
+ * handled by the Nou AI Node backend proxy. Static hosts commonly respond with 404, 405,
+ * 501, or HTML fallback pages when receiving POST /api/* requests.
+ */
+export function shouldFallbackFromStaticProxy(
+  status: number,
+  contentType: string,
+  hasProxyMarkerHeader: boolean
+): boolean {
+  if (hasProxyMarkerHeader) {
+    return false;
+  }
+  const lowerCt = (contentType || '').toLowerCase();
+  return (
+    status === 404 ||
+    status === 405 ||
+    status === 501 ||
+    lowerCt.includes('text/html')
+  );
+}
+
+/**
+ * Returns true when GET /models is unsupported by an OpenAI-compatible gateway
+ * (404/405/501), signaling that a minimal POST /chat/completions probe should run next.
+ */
+export function shouldProbeChatCompletionFallback(status: number): boolean {
+  return status === 404 || status === 405 || status === 501;
+}
+
+/**
+ * Extracts a readable error string from upstream provider responses (including nested
+ * OpenAI `{ error: { message } }` JSON payloads or plain/HTML error responses).
+ */
+export function extractUpstreamErrorMessage(
+  rawBody: string,
+  status: number,
+  fallbackLabel = 'Provider'
+): string {
+  const trimmed = rawBody.trim();
+  let parsedMessage = '';
+
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const nestedErr = parsed.error;
+      if (typeof nestedErr === 'string' && nestedErr.trim()) {
+        parsedMessage = nestedErr.trim();
+      } else if (nestedErr && typeof nestedErr === 'object') {
+        const msg = (nestedErr as Record<string, unknown>).message;
+        if (typeof msg === 'string' && msg.trim()) {
+          parsedMessage = msg.trim();
+        }
+      }
+      if (!parsedMessage && typeof parsed.message === 'string' && parsed.message.trim()) {
+        parsedMessage = parsed.message.trim();
+      }
+      if (!parsedMessage && typeof parsed.detail === 'string' && parsed.detail.trim()) {
+        parsedMessage = parsed.detail.trim();
+      }
+    } catch {
+      // Not JSON — ignore HTML pages and keep concise plain-text errors
+      if (!trimmed.startsWith('<') && !trimmed.toLowerCase().includes('<!doctype')) {
+        parsedMessage = trimmed.slice(0, 260);
+      }
+    }
+  }
+
+  if (parsedMessage) {
+    return parsedMessage;
+  }
+
+  if (status === 401) {
+    return `${fallbackLabel} rejected the API key (HTTP 401 Unauthorized). Check your key and try again.`;
+  }
+  if (status === 403) {
+    return `${fallbackLabel} denied access (HTTP 403 Forbidden). Check key permissions or account billing.`;
+  }
+  if (status === 405) {
+    return `${fallbackLabel} returned HTTP 405 (Method Not Allowed). Verify the base URL path (e.g. https://api.openai.com/v1) or use Save Key.`;
+  }
+  if (status === 429) {
+    return `${fallbackLabel} returned HTTP 429 (Rate limit or quota exceeded).`;
+  }
+  return `${fallbackLabel} returned HTTP ${status}. Verify link & key.`;
+}
+
+/**
  * Resolves any user-pasted provider portal URL or API base URL (such as
  * `aistudio.google.com`, `https://api.mistral.ai/v1`, or `https://api.together.xyz/v1`)
  * into a safe, normalized HTTPS API endpoint and protocol.
@@ -203,9 +331,11 @@ export function resolveProviderLink(rawInput: string): ResolvedProviderLink {
     };
   }
 
-  // Generic OpenAI-compatible HTTPS endpoint: preserve path cleanly (strip trailing slash)
+  // Generic OpenAI-compatible HTTPS endpoint: preserve path cleanly (strip trailing slash/action paths)
   const cleanPath = parsed.pathname.replace(/\/+$/, '');
-  const resolvedBaseUrl = `${parsed.origin}${cleanPath === '/' ? '' : cleanPath}`;
+  const resolvedBaseUrl = normalizeEndpointBaseUrl(
+    `${parsed.origin}${cleanPath === '/' ? '' : cleanPath}`
+  );
   const friendlyHost = hostname.replace(/^api\./, '').split('.')[0] || hostname;
   const titleName = friendlyHost.charAt(0).toUpperCase() + friendlyHost.slice(1);
 

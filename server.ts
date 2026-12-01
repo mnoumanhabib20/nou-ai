@@ -16,6 +16,10 @@ import {
   upgradeDeprecatedModel,
 } from './src/utils/modelResolver.ts';
 import { sanitizeGeminiTurns } from './src/utils/streamHelpers.ts';
+import {
+  buildEndpointUrl,
+  normalizeEndpointBaseUrl,
+} from './src/utils/endpointResolver.ts';
 
 dotenv.config();
 
@@ -835,9 +839,26 @@ async function startServer() {
   });
 
   /**
+   * Handle CORS preflight cleanly on LLM proxy endpoints (never return 405).
+   */
+  const handleProxyPreflight = (_req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, x-api-key, anthropic-version, http-referer, x-title'
+    );
+    res.status(204).end();
+  };
+
+  app.options('/api/llm/proxy', handleProxyPreflight);
+  app.options('/api/llm/custom-proxy', handleProxyPreflight);
+
+  /**
    * Allowlisted CORS relay for built-in BYOK providers.
    */
   app.post('/api/llm/proxy', async (req: Request, res: Response) => {
+    res.setHeader('X-Nou-Proxy', '1');
     const { provider, endpointPath, method, headers, body } = req.body as {
       provider?: string;
       endpointPath?: string;
@@ -861,10 +882,13 @@ async function startServer() {
       return;
     }
 
-    const targetUrl = `${ALLOWED_PROVIDER_BASES[provider]}${cleanPath}`;
-    const safeHeaders: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
+    const upstreamMethod =
+      typeof method === 'string' && method.toUpperCase() === 'GET' ? 'GET' : 'POST';
+    const targetUrl = buildEndpointUrl(ALLOWED_PROVIDER_BASES[provider], cleanPath);
+    const safeHeaders: Record<string, string> = {};
+    if (upstreamMethod !== 'GET') {
+      safeHeaders['Content-Type'] = 'application/json';
+    }
 
     if (headers) {
       for (const [k, v] of Object.entries(headers)) {
@@ -890,9 +914,9 @@ async function startServer() {
 
     try {
       const upstream = await fetch(targetUrl, {
-        method: method === 'GET' ? 'GET' : 'POST',
+        method: upstreamMethod,
         headers: safeHeaders,
-        body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
+        body: upstreamMethod === 'GET' ? undefined : JSON.stringify(body ?? {}),
         signal: controller.signal,
         redirect: 'error',
       });
@@ -930,6 +954,7 @@ async function startServer() {
    * SSRF-guarded relay for user-connected custom provider HTTPS URLs (e.g. Mistral, Together, xAI, OpenAI-compatible gateways).
    */
   app.post('/api/llm/custom-proxy', async (req: Request, res: Response) => {
+    res.setHeader('X-Nou-Proxy', '1');
     const { baseUrl, endpointPath, method, headers, body } = req.body as {
       baseUrl?: string;
       endpointPath?: string;
@@ -963,12 +988,17 @@ async function startServer() {
       return;
     }
 
-    const baseStr = `${safeBase.origin}${safeBase.pathname.replace(/\/+$/, '')}`;
-    const targetUrl = `${baseStr}${cleanPath}`;
+    const normalizedBase = normalizeEndpointBaseUrl(
+      `${safeBase.origin}${safeBase.pathname.replace(/\/+$/, '')}`
+    );
+    const upstreamMethod =
+      typeof method === 'string' && method.toUpperCase() === 'GET' ? 'GET' : 'POST';
+    const targetUrl = buildEndpointUrl(normalizedBase, cleanPath);
 
-    const safeHeaders: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
+    const safeHeaders: Record<string, string> = {};
+    if (upstreamMethod !== 'GET') {
+      safeHeaders['Content-Type'] = 'application/json';
+    }
     if (headers) {
       for (const [k, v] of Object.entries(headers)) {
         const lower = k.toLowerCase();
@@ -993,9 +1023,9 @@ async function startServer() {
 
     try {
       const upstream = await fetch(targetUrl, {
-        method: method === 'GET' ? 'GET' : 'POST',
+        method: upstreamMethod,
         headers: safeHeaders,
-        body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
+        body: upstreamMethod === 'GET' ? undefined : JSON.stringify(body ?? {}),
         signal: controller.signal,
         redirect: 'error',
       });

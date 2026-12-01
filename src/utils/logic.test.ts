@@ -14,7 +14,15 @@ import {
   parseCsvToTable,
   parseMarkdownTables,
 } from './artifactDetector.ts';
-import { getProviderApiKeyGuide, resolveProviderLink } from './endpointResolver.ts';
+import {
+  buildEndpointUrl,
+  extractUpstreamErrorMessage,
+  getProviderApiKeyGuide,
+  normalizeEndpointBaseUrl,
+  resolveProviderLink,
+  shouldFallbackFromStaticProxy,
+  shouldProbeChatCompletionFallback,
+} from './endpointResolver.ts';
 import {
   detectQuizIntent,
   evaluateShortAnswer,
@@ -561,4 +569,61 @@ test('modelResolver upgrades deprecated Gemini models, ranks latest models first
   assert.equal(chain[0], 'gemini-3.8-flash');
   assert.ok(chain.includes('gemini-4-hydrogen'));
   assert.ok(!chain.includes('gemini-2.5-flash'));
+});
+
+test('endpointResolver normalizes base URLs, prevents /v1/v1 or /models/models, and handles 405 fallback & nested errors', () => {
+  assert.equal(
+    normalizeEndpointBaseUrl('https://api.openai.com/v1/'),
+    'https://api.openai.com/v1'
+  );
+  assert.equal(
+    normalizeEndpointBaseUrl('https://gateway.example.com/v1/chat/completions/'),
+    'https://gateway.example.com/v1'
+  );
+  assert.equal(
+    normalizeEndpointBaseUrl('https://gateway.example.com/v1/models'),
+    'https://gateway.example.com/v1'
+  );
+  assert.equal(
+    normalizeEndpointBaseUrl('https://gateway.example.com/v1/v1'),
+    'https://gateway.example.com/v1'
+  );
+
+  assert.equal(
+    buildEndpointUrl('https://api.openai.com/v1/', '/models'),
+    'https://api.openai.com/v1/models'
+  );
+  assert.equal(
+    buildEndpointUrl('https://api.openai.com/v1', '/v1/chat/completions'),
+    'https://api.openai.com/v1/chat/completions'
+  );
+
+  // Static hosts returning 405/404/HTML without X-Nou-Proxy header must trigger direct fallback
+  assert.equal(shouldFallbackFromStaticProxy(405, 'text/plain', false), true);
+  assert.equal(shouldFallbackFromStaticProxy(404, 'text/html', false), true);
+  assert.equal(shouldFallbackFromStaticProxy(200, 'text/html; charset=utf-8', false), true);
+  // Responses originating from the live Node proxy (X-Nou-Proxy: 1) must NOT fall back unnecessarily
+  assert.equal(shouldFallbackFromStaticProxy(405, 'application/json', true), false);
+  assert.equal(shouldFallbackFromStaticProxy(401, 'application/json', false), false);
+
+  assert.equal(shouldProbeChatCompletionFallback(405), true);
+  assert.equal(shouldProbeChatCompletionFallback(404), true);
+  assert.equal(shouldProbeChatCompletionFallback(501), true);
+  assert.equal(shouldProbeChatCompletionFallback(401), false);
+
+  // Nested OpenAI error payload extraction
+  const openAi401 = JSON.stringify({
+    error: {
+      message: 'Incorrect API key provided: sk-proj-****.',
+      type: 'invalid_request_error',
+      code: 'invalid_api_key',
+    },
+  });
+  assert.equal(
+    extractUpstreamErrorMessage(openAi401, 401, 'OpenAI'),
+    'Incorrect API key provided: sk-proj-****.'
+  );
+  assert.ok(
+    extractUpstreamErrorMessage('<html><body>405 Not Allowed</body></html>', 405, 'Provider').includes('405')
+  );
 });
