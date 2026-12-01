@@ -1,7 +1,10 @@
 import type { ThinkingLevelOption, ToolModeId } from '../types';
 
 const IMAGE_PROMPT_REGEX =
-  /^\s*(?:please\s+)?(?:generate|create|draw|make|design|render)\s+(?:an?\s+)?(?:high[\s-]?res(?:olution)?\s+|realistic\s+|detailed\s+)?(?:image|picture|photo|photograph|illustration|logo|artwork|poster|banner)\b/i;
+  /^\s*(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?(?:generate|create|draw|make|design|render|paint|sketch|illustrate)\s+(?:me\s+)?(?:an?\s+)?(?:[\w-]+\s+){0,4}(?:image|picture|photo|photograph|illustration|logo|artwork|poster|banner|drawing|sketch|wallpaper)\b/i;
+
+const IMAGE_EXCLUSION_REGEX =
+  /\b(?:app|website|web\s*page|webpage|landing\s+page|quiz|mcqs?|spreadsheet|excel|csv|table|chart|graph|diagram|flowchart|document|report|html)\b/i;
 
 const VIDEO_PROMPT_REGEX =
   /^\s*(?:please\s+)?(?:generate|create|make|render)\s+(?:a\s+)?(?:short\s+|ai\s+)?(?:video|clip|animation|reel)\b/i;
@@ -39,7 +42,7 @@ export function detectAutoToolMode(
   const text = prompt.trim();
   if (!text) return 'general';
 
-  if (IMAGE_PROMPT_REGEX.test(text)) {
+  if (IMAGE_PROMPT_REGEX.test(text) && !IMAGE_EXCLUSION_REGEX.test(text)) {
     return 'create-image';
   }
   if (VIDEO_PROMPT_REGEX.test(text)) {

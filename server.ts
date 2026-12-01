@@ -697,34 +697,45 @@ async function startServer() {
       return { images, text: textParts.join('\n').trim(), groundingSources };
     };
 
+    const imageModels = [
+      'gemini-2.5-flash-image',
+      'gemini-3.1-flash-image-preview',
+      'gemini-3.1-flash-image',
+      'gemini-3.1-flash-lite-image',
+      'gemini-nano-banana-2.1',
+    ];
+
     try {
       let result: ReturnType<typeof extractImageResponse> | null = null;
-      let modelUsed = 'gemini-nano-banana-2.1';
-      try {
-        const resp = await ai.models.generateContent({
-          model: 'gemini-nano-banana-2.1',
-          contents: prompt.trim(),
-          config: {
-            responseModalities: ['IMAGE', 'TEXT'],
-            tools: [{ googleSearch: { searchTypes: { webSearch: {}, imageSearch: {} } } }],
-          },
-        });
-        result = extractImageResponse(resp);
-      } catch {
-        modelUsed = 'gemini-3.1-flash-lite-image';
-        const fallbackResp = await ai.models.generateContent({
-          model: 'gemini-3.1-flash-lite-image',
-          contents: prompt.trim(),
-          config: {
-            responseModalities: ['IMAGE', 'TEXT'],
-          },
-        });
-        result = extractImageResponse(fallbackResp);
+      let modelUsed = imageModels[0];
+      let lastErrMsg = 'No image was returned by the model.';
+
+      for (const candidateModel of imageModels) {
+        try {
+          const resp = await ai.models.generateContent({
+            model: candidateModel,
+            contents: prompt.trim(),
+            config: {
+              responseModalities: ['IMAGE', 'TEXT'],
+            },
+          });
+          const parsed = extractImageResponse(resp);
+          if (parsed.images.length > 0) {
+            result = parsed;
+            modelUsed = candidateModel;
+            break;
+          }
+          if (parsed.text) {
+            lastErrMsg = parsed.text;
+          }
+        } catch (err: unknown) {
+          lastErrMsg = err instanceof Error ? err.message : lastErrMsg;
+        }
       }
 
       if (!result || result.images.length === 0) {
         res.status(502).json({
-          error: result?.text || 'No image was returned by the model. Try a more descriptive prompt.',
+          error: lastErrMsg || 'No image was returned by the model. Try a more descriptive prompt.',
         });
         return;
       }

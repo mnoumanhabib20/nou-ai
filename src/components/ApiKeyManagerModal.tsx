@@ -33,6 +33,8 @@ import { maskApiKey } from '../utils/cryptoVault';
 import {
   isDeprecatedGeminiModel,
   isNonChatModel,
+  MAX_MODELS_PER_CONNECTOR,
+  rankAndFilterModels,
   upgradeDeprecatedModel,
 } from '../utils/modelResolver';
 import {
@@ -761,6 +763,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                           >
                             {ep.availableModels
                               .filter((m) => !isNonChatModel(m))
+                              .slice(0, MAX_MODELS_PER_CONNECTOR)
                               .map((m) => (
                                 <option key={m} value={m}>
                                   {m}
@@ -1023,12 +1026,20 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 const decrypted = decryptedKeys[providerId];
                 const draft = draftInputs[providerId] ?? '';
                 const testStatus = testMessages[providerId];
-                const modelChoices =
+                const rawChoices =
                   saved?.fetchedModels && saved.fetchedModels.length > 0
                     ? saved.fetchedModels
                     : cfg.availableModels.map((m) => m.id);
+                const modelChoices = rankAndFilterModels(
+                  providerId,
+                  rawChoices,
+                  MAX_MODELS_PER_CONNECTOR
+                );
                 const selectedModel =
-                  selectedModelsByProvider[providerId] || cfg.defaultModel;
+                  (selectedModelsByProvider[providerId] &&
+                  modelChoices.includes(selectedModelsByProvider[providerId]!)
+                    ? selectedModelsByProvider[providerId]!
+                    : modelChoices[0]) || cfg.defaultModel;
 
                 const providerBudget = calculateTokenBudget(
                   saved?.tokensUsed ?? 0,

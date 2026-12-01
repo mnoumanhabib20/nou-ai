@@ -34,6 +34,7 @@ import {
 import { decryptApiKey, encryptApiKey } from '../utils/cryptoVault';
 import {
   isNonChatModel,
+  MAX_MODELS_PER_CONNECTOR,
   rankAndFilterModels,
   upgradeDeprecatedModel,
   type ModelFamilyKind,
@@ -108,12 +109,34 @@ function sanitizeVaultPayload(payload: AccountKeyringPayload): AccountKeyringPay
     }
   }
 
+  const nextStoredKeys: Partial<Record<ProviderId, StoredProviderKey>> = {};
+  for (const [k, entry] of Object.entries(payload.storedKeys || {}) as Array<
+    [ProviderId, StoredProviderKey | undefined]
+  >) {
+    if (!entry || !PROVIDERS[k]) continue;
+    const cleanedFetched = entry.fetchedModels
+      ? rankAndFilterModels(k, entry.fetchedModels, MAX_MODELS_PER_CONNECTOR)
+      : undefined;
+    const cleanedSelected = entry.selectedModel
+      ? upgradeDeprecatedModel(k, entry.selectedModel)
+      : undefined;
+    nextStoredKeys[k] = {
+      ...entry,
+      fetchedModels: cleanedFetched,
+      selectedModel: cleanedSelected,
+    };
+  }
+
   const nextCustomEndpoints: Record<string, CustomEndpointConfig> = {};
   for (const [id, ep] of Object.entries(payload.customEndpoints || {})) {
     if (!ep) continue;
     const kind = inferCustomKind(ep);
     const upgradedDefault = upgradeDeprecatedModel(kind, ep.defaultModel);
-    const rankedAvailable = rankAndFilterModels(kind, ep.availableModels || []);
+    const rankedAvailable = rankAndFilterModels(
+      kind,
+      ep.availableModels || [],
+      MAX_MODELS_PER_CONNECTOR
+    );
     nextCustomEndpoints[id] = {
       ...ep,
       defaultModel: upgradedDefault,
@@ -124,6 +147,7 @@ function sanitizeVaultPayload(payload: AccountKeyringPayload): AccountKeyringPay
 
   return {
     ...payload,
+    storedKeys: nextStoredKeys,
     selectedModelsByProvider: nextSelectedModels,
     customEndpoints: nextCustomEndpoints,
   };
@@ -1128,9 +1152,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const encrypted = await encryptApiKey(rawKey.trim(), pin);
     const prevEntry = get().storedKeys[provider];
     const sanitizedFetchedModels = meta?.fetchedModels
-      ? rankAndFilterModels(provider, meta.fetchedModels)
+      ? rankAndFilterModels(provider, meta.fetchedModels, MAX_MODELS_PER_CONNECTOR)
       : prevEntry?.fetchedModels
-      ? rankAndFilterModels(provider, prevEntry.fetchedModels)
+      ? rankAndFilterModels(provider, prevEntry.fetchedModels, MAX_MODELS_PER_CONNECTOR)
       : undefined;
     const rawSelectedModel = meta?.selectedModel ?? prevEntry?.selectedModel;
     const sanitizedSelectedModel = rawSelectedModel

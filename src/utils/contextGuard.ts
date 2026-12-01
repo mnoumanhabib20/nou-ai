@@ -172,23 +172,47 @@ export function guardContextWindow(
 }
 
 export function shouldFailoverStatus(status: number, errorMessage = ''): boolean {
-  if (status === 429 || status === 402 || status === 503 || status === 529) {
+  if (
+    status === 429 ||
+    status === 402 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    status === 529
+  ) {
     return true;
   }
   if (isModelUnavailableError(status, errorMessage)) {
     return true;
   }
   const normalized = errorMessage.toLowerCase();
+  if (
+    status === 403 &&
+    !normalized.includes('invalid api key') &&
+    !normalized.includes('incorrect api key')
+  ) {
+    return true;
+  }
   return (
     normalized.includes('rate limit') ||
     normalized.includes('quota') ||
+    normalized.includes('limit: 0') ||
     normalized.includes('resource_exhausted') ||
     normalized.includes('insufficient') ||
     normalized.includes('credit') ||
+    normalized.includes('balance') ||
+    normalized.includes('billing') ||
+    normalized.includes('payment') ||
+    normalized.includes('exceeded') ||
+    normalized.includes('tier') ||
+    normalized.includes('upgrade') ||
+    normalized.includes('not enabled') ||
     normalized.includes('overloaded') ||
     normalized.includes('context length') ||
     normalized.includes('maximum context') ||
-    normalized.includes('too many requests')
+    normalized.includes('too many requests') ||
+    normalized.includes('no response text')
   );
 }
 
@@ -201,8 +225,16 @@ export function describeFailoverReason(
   if (isModelUnavailableError(status, errorMessage)) {
     return `${providerName} model unavailable`;
   }
-  if (status === 402 || lower.includes('credit') || lower.includes('insufficient')) {
-    return `${providerName} credits exhausted`;
+  if (
+    status === 402 ||
+    lower.includes('credit') ||
+    lower.includes('insufficient') ||
+    lower.includes('balance') ||
+    lower.includes('billing') ||
+    lower.includes('payment') ||
+    lower.includes('limit: 0')
+  ) {
+    return `${providerName} credits/quota exhausted`;
   }
   if (
     status === 429 ||
@@ -211,6 +243,9 @@ export function describeFailoverReason(
     lower.includes('resource_exhausted')
   ) {
     return `${providerName} quota limit`;
+  }
+  if (status === 403) {
+    return `${providerName} plan/access limit`;
   }
   if (status === 503 || status === 529 || lower.includes('overloaded')) {
     return `${providerName} overloaded`;

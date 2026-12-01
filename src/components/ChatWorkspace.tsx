@@ -93,7 +93,12 @@ import {
   stripQuizJsonBlock,
 } from '../utils/quizParser';
 import { buildGlobalTrainingPromptBlock } from '../utils/crossChatMemory';
-import { isNonChatModel } from '../utils/modelResolver';
+import {
+  isNonChatModel,
+  MAX_MODELS_PER_CONNECTOR,
+  rankAndFilterModels,
+  type ModelFamilyKind,
+} from '../utils/modelResolver';
 import { detectAutoToolMode, shouldEnableWebSearch } from '../utils/toolRouter';
 import { formatToolConnectionError } from '../utils/toolErrorHelpers';
 import { ArtifactPanel } from './ArtifactPanel';
@@ -413,9 +418,31 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     ];
 
     for (const ep of customList) {
-      const models = (ep.availableModels.length > 0 ? ep.availableModels : [ep.defaultModel]).filter(
-        (m) => !isNonChatModel(m)
+      const customKind: ModelFamilyKind =
+        ep.protocol === 'gemini'
+          ? 'gemini'
+          : ep.protocol === 'anthropic'
+          ? 'anthropic'
+          : ep.resolvedBaseUrl.includes('openai.com')
+          ? 'openai'
+          : ep.resolvedBaseUrl.includes('groq.com')
+          ? 'groq'
+          : ep.resolvedBaseUrl.includes('openrouter.ai')
+          ? 'openrouter'
+          : ep.resolvedBaseUrl.includes('deepseek.com')
+          ? 'deepseek'
+          : 'openai-compatible';
+      const rawCustomModels =
+        ep.availableModels.length > 0 ? ep.availableModels : [ep.defaultModel];
+      const rankedCustom = rankAndFilterModels(
+        customKind,
+        rawCustomModels,
+        MAX_MODELS_PER_CONNECTOR
       );
+      const models =
+        rankedCustom.length > 0
+          ? rankedCustom
+          : rawCustomModels.filter((m) => !isNonChatModel(m)).slice(0, MAX_MODELS_PER_CONNECTOR);
       for (const m of models) {
         items.push({
           value: `custom:${ep.id}:${m}`,
@@ -431,10 +458,17 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           ? serverOwnerAuthorized
           : Boolean(storedKeys[providerId]);
       if (!hasAccess) continue;
-      for (const m of cfg.availableModels) {
+      const savedFetched = storedKeys[providerId]?.fetchedModels;
+      const rawIds =
+        savedFetched && savedFetched.length > 0
+          ? savedFetched
+          : cfg.availableModels.map((m) => m.id);
+      const topIds = rankAndFilterModels(providerId, rawIds, MAX_MODELS_PER_CONNECTOR);
+      for (const id of topIds) {
+        const meta = cfg.availableModels.find((m) => m.id === id);
         items.push({
-          value: `${providerId}:${m.id}`,
-          label: `${cfg.shortName} · ${m.label}`,
+          value: `${providerId}:${id}`,
+          label: `${cfg.shortName} · ${meta?.label ?? id}`,
         });
       }
     }
@@ -687,7 +721,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     const assistantId = `msg-${Date.now() + 1}-a`;
     const startedAt = performance.now();
 
-    // Direct Image Generation Tool / Prompt
+    // Direct Image Generation Tool / Prompt (with multi-model, cross-provider & SVG fallback)
     if (effectiveToolId === 'create-image') {
       const controller = new AbortController();
       abortControllerRef.current = controller;
@@ -700,29 +734,132 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       });
       setIsStreaming(true);
       try {
-        const res = await generateWorkspaceImage({
-          prompt: lastUserText,
-          byokGeminiKey: resolveByokGeminiKey(),
-          signal: controller.signal,
-        });
-        const latencyMs = Math.round(performance.now() - startedAt);
-        const mediaItems = res.images.map((img, idx) => ({
-          id: `media-img-${Date.now()}-${idx}`,
-          kind: 'image' as const,
-          dataUrl: img.dataUrl,
-          mimeType: img.mimeType,
-          prompt: lastUserText,
-          createdAt: Date.now(),
-        }));
-        updateMessageContent(activeChat.id, assistantId, (prev) => ({
-          ...prev,
-          content: res.text || `Generated image for: "${lastUserText}"`,
-          generatedMedia: mediaItems,
-          groundingSources: res.groundingSources,
-          providerUsed: serverOwnerAuthorized ? 'gemini-server' : 'gemini',
-          modelUsed: res.modelUsed,
-          latencyMs,
-        }));
+        const openaiImageEndpoints = [
+          ...(decryptedKeys.openai
+            ? [
+                {
+                  id: 'openai',
+                  label: 'OpenAI',
+                  baseUrl: 'https://api.openai.com/v1',
+                  apiKey: decryptedKeys.openai,
+                },
+              ]
+            : []),
+          ...customList
+            .filter(
+              (ep) =>
+                ep.protocol === 'openai-compatible' &&
+                ep.resolvedBaseUrl.includes('openai.com') &&
+                Boolean(decryptedCustomKeys[ep.id])
+            )
+            .map((ep) => ({
+              id: ep.id,
+              label: ep.name,
+              baseUrl: ep.resolvedBaseUrl,
+              apiKey: decryptedCustomKeys[ep.id]!,
+            })),
+        ];
+
+        try {
+          const res = await generateWorkspaceImage({
+            prompt: lastUserText,
+            byokGeminiKey: resolveByokGeminiKey(),
+            allowServerOwnerGemini: serverOwnerAuthorized,
+            openaiEndpoints: openaiImageEndpoints,
+            signal: controller.signal,
+          });
+          const latencyMs = Math.round(performance.now() - startedAt);
+          const mediaItems = res.images.map((img, idx) => ({
+            id: `media-img-${Date.now()}-${idx}`,
+            kind: 'image' as const,
+            dataUrl: img.dataUrl,
+            mimeType: img.mimeType,
+            prompt: lastUserText,
+            createdAt: Date.now(),
+          }));
+          updateMessageContent(activeChat.id, assistantId, (prev) => ({
+            ...prev,
+            content: res.text || `Generated image for: "${lastUserText}"`,
+            generatedMedia: mediaItems,
+            groundingSources: res.groundingSources,
+            providerUsed: res.providerUsed,
+            modelUsed: res.modelUsed,
+            failoverNotice: res.failoverNotice ?? prev.failoverNotice,
+            latencyMs,
+          }));
+        } catch (imgErr: unknown) {
+          if ((imgErr as { name?: string })?.name === 'AbortError' || controller.signal.aborted) {
+            throw imgErr;
+          }
+
+          // Raster image models unavailable or 0-quota: seamlessly fall back to any connected text provider
+          // (Gemini -> Claude -> OpenAI -> Groq -> OpenRouter -> DeepSeek) to render a crisp vector SVG illustration.
+          const svgFallback = await streamWithAutoFailover({
+            messages: [
+              {
+                id: `svg-req-${Date.now()}`,
+                role: 'user',
+                createdAt: Date.now(),
+                content: `Create a clean, detailed, colorful vector SVG illustration for: "${lastUserText}".`,
+              },
+            ],
+            systemPrompt:
+              'You are a vector illustrator. Output ONLY a single valid, self-contained <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500">...</svg> artwork with rich shapes, clean sky/background gradients, and crisp composition. Do not output JSON, tool calls, or markdown explanations.',
+            selectedMode: activeChat.selectedMode,
+            priorityOrder,
+            decryptedKeys,
+            selectedModelsByProvider,
+            allowServerOwnerGemini: serverOwnerAuthorized,
+            customEndpoints: customList,
+            decryptedCustomKeys,
+            temperature: 0.5,
+            maxOutputTokens: 4096,
+            thinkingLevel: 'low',
+            enableSearch: false,
+            signal: controller.signal,
+            onToken: () => {},
+          });
+
+          const svgMatch = svgFallback.fullText.match(/<svg\b[\s\S]*?<\/svg>/i);
+          if (!svgMatch) {
+            throw imgErr;
+          }
+          const cleanSvg = svgMatch[0].includes('xmlns=')
+            ? svgMatch[0]
+            : svgMatch[0].replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"');
+          const encodedSvg = `data:image/svg+xml;base64,${btoa(
+            unescape(encodeURIComponent(cleanSvg))
+          )}`;
+          const latencyMs = Math.round(performance.now() - startedAt);
+          const imgErrMsg =
+            imgErr instanceof Error ? imgErr.message : 'Raster image quota unavailable';
+
+          updateMessageContent(activeChat.id, assistantId, (prev) => ({
+            ...prev,
+            content: `Generated vector illustration for: "${lastUserText}"`,
+            generatedMedia: [
+              {
+                id: `media-svg-${Date.now()}`,
+                kind: 'image',
+                dataUrl: encodedSvg,
+                mimeType: 'image/svg+xml',
+                prompt: lastUserText,
+                createdAt: Date.now(),
+              },
+            ],
+            providerUsed: svgFallback.providerUsed,
+            modelUsed: svgFallback.modelUsed,
+            failoverNotice: {
+              fromProvider: serverOwnerAuthorized ? 'gemini-server' : 'gemini',
+              fromModel: 'gemini-image',
+              toProvider: svgFallback.providerUsed,
+              toModel: svgFallback.modelUsed,
+              reason: `${imgErrMsg} — rendered vector SVG illustration`,
+              occurredAt: Date.now(),
+            },
+            latencyMs,
+          }));
+        }
       } catch (err: unknown) {
         if ((err as { name?: string })?.name === 'AbortError') {
           updateMessageContent(activeChat.id, assistantId, (prev) => ({
@@ -1670,6 +1807,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                                           ? 'mp4'
                                           : media.mimeType.includes('webm')
                                           ? 'webm'
+                                          : media.mimeType.includes('svg')
+                                          ? 'svg'
                                           : media.mimeType.includes('jpeg')
                                           ? 'jpg'
                                           : 'png'

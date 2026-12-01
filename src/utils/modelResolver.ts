@@ -15,27 +15,29 @@ export const LATEST_GEMINI_MODELS = [
   'gemini-4-neon',
 ] as const;
 
+export const MAX_MODELS_PER_CONNECTOR = 3;
+
 const LATEST_DEFAULTS_BY_KIND: Record<ModelFamilyKind, string[]> = {
-  'gemini-server': ['gemini-3.1-flash-lite', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-4-neon'],
-  gemini: ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen', 'gemini-4-neon'],
-  openai: ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini', 'gpt-4.1'],
-  anthropic: ['claude-3-5-sonnet-latest', 'claude-3-5-haiku-latest', 'claude-3-7-sonnet-latest'],
+  'gemini-server': ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+  gemini: ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+  openai: ['gpt-4o-mini', 'gpt-4.1-mini', 'gpt-4.1-nano'],
+  anthropic: ['claude-3-5-haiku-latest', 'claude-3-5-sonnet-latest', 'claude-3-7-sonnet-latest'],
   groq: [
     'llama-3.3-70b-versatile',
     'llama-3.1-8b-instant',
     'meta-llama/llama-4-scout-17b-16e-instruct',
   ],
   openrouter: [
-    'anthropic/claude-3.5-sonnet',
-    'openai/gpt-4o-mini',
-    'google/gemini-2.5-flash',
+    'meta-llama/llama-3.3-70b-instruct:free',
+    'deepseek/deepseek-r1:free',
+    'google/gemma-3-27b-it:free',
   ],
   deepseek: ['deepseek-chat', 'deepseek-reasoner'],
   'openai-compatible': [],
 };
 
 const NON_CHAT_MODEL_RE =
-  /(?:^|[-_/:])(embedding|embed|aqa|imagen|veo|tts|whisper|dall-e|moderation|transcribe|realtime|sora|lyria|robotics|computer-use|bison|gecko|image|imagegen|nano-banana|audio|speech|search-only)(?:$|[-_/:.0-9])/i;
+  /(?:^|[-_/:])(embedding|embed|aqa|imagen|veo|tts|whisper|dall-e|moderation|transcribe|realtime|sora|lyria|robotics|computer-use|bison|gecko|image|imagegen|nano-banana|audio|speech|search-only|search-preview|search-api|customtools|deep-research|guard|safeguard|playai|orpheus|babbage|davinci|codex)(?:$|[-_/:.0-9])/i;
 
 const DEPRECATED_GEMINI_RE =
   /^(?:models\/)?gemini-(?:1\.0|1\.5|2\.0|2\.5|pro-vision)(?:[-.]|$)/i;
@@ -71,7 +73,7 @@ export function upgradeDeprecatedModel(
   }
   if ((kind === 'gemini' || kind === 'gemini-server') && isDeprecatedGeminiModel(clean)) {
     if (clean.includes('pro')) {
-      return kind === 'gemini-server' ? 'gemini-4-hydrogen' : 'gemini-4-neon';
+      return kind === 'gemini-server' ? 'gemini-4-hydrogen' : 'gemini-3.8-flash';
     }
     return kind === 'gemini-server' ? 'gemini-3.1-flash-lite' : 'gemini-3.8-flash';
   }
@@ -160,66 +162,99 @@ function scoreModelForRanking(kind: ModelFamilyKind, modelId: string): number {
   if (NON_CHAT_MODEL_RE.test(lower)) return -1000;
 
   if (kind === 'gemini' || kind === 'gemini-server') {
-    if (lower === 'gemini-3.8-flash') return 200;
-    if (lower === 'gemini-4-hydrogen') return 195;
-    if (lower === 'gemini-3.1-flash-lite') return 190;
-    if (lower === 'gemini-4-neon') return 180;
-    if (lower.startsWith('gemini-4')) return 170;
-    if (lower.startsWith('gemini-3.8')) return 165;
-    if (lower.startsWith('gemini-3.1')) return 160;
-    if (lower.startsWith('gemini-3')) return 150;
-    if (lower.includes('-exp') || lower.includes('preview')) return 40;
+    // Prioritize stable, free-plan-accessible latest Gemini text models first
+    if (lower === 'gemini-3.8-flash') return 300;
+    if (lower === 'gemini-4-hydrogen') return 295;
+    if (lower === 'gemini-3.1-flash-lite') return 290;
+    if (lower === 'gemini-3.7-flash') return 260;
+    if (lower === 'gemini-3.6-flash') return 255;
+    if (lower === 'gemini-3.5-flash') return 250;
+    if (lower === 'gemini-3.5-flash-lite') return 245;
+    if (lower === 'gemini-4-neon') return 210;
+    if (lower === 'gemini-3-flash-preview') return 180;
+    if (lower.startsWith('gemma-')) return 110;
+    if (lower.includes('-pro') || lower.includes('preview') || lower.includes('-exp')) return 60;
+    if (lower.startsWith('gemini-4')) return 200;
+    if (lower.startsWith('gemini-3.8')) return 220;
+    if (lower.startsWith('gemini-3.1')) return 190;
+    if (lower.startsWith('gemini-3')) return 170;
     if (isDeprecatedGeminiModel(lower)) return -500;
     return 50;
   }
 
   if (kind === 'openai') {
-    if (lower === 'gpt-4o-mini') return 180;
-    if (lower === 'gpt-4o') return 175;
-    if (lower.startsWith('gpt-4.1')) return 170;
-    if (lower.startsWith('o4-') || lower.startsWith('o3-')) return 150;
-    if (lower.startsWith('gpt-3.5')) return 20;
-    return 60;
+    const datedPenalty = /-\d{4}-\d{2}-\d{2}$/.test(lower) ? -90 : 0;
+    if (lower === 'gpt-4o-mini') return 300;
+    if (lower === 'gpt-4.1-mini') return 295;
+    if (lower === 'gpt-4.1-nano') return 290;
+    if (lower === 'gpt-4o') return 270;
+    if (lower === 'gpt-4.1') return 260;
+    if (lower.includes('-pro') || lower.startsWith('o1-pro')) return 20;
+    if (lower.startsWith('o4-mini') || lower.startsWith('o3-mini')) return 180 + datedPenalty;
+    if (lower.startsWith('gpt-4.1')) return 170 + datedPenalty;
+    if (lower.startsWith('gpt-4o')) return 160 + datedPenalty;
+    if (lower.startsWith('gpt-3.5')) return 40 + datedPenalty;
+    return 60 + datedPenalty;
   }
 
   if (kind === 'anthropic') {
-    if (lower.includes('claude-sonnet-4') || lower.includes('claude-4')) return 190;
-    if (lower.includes('claude-3-7-sonnet')) return 185;
-    if (lower.includes('claude-3-5-sonnet')) return 180;
-    if (lower.includes('claude-3-5-haiku')) return 170;
-    return 60;
+    const datedPenalty = /-\d{8}$/.test(lower) ? -25 : 0;
+    if (lower === 'claude-3-5-haiku-latest' || lower.startsWith('claude-3-5-haiku')) {
+      return 300 + datedPenalty;
+    }
+    if (lower === 'claude-3-5-sonnet-latest' || lower.startsWith('claude-3-5-sonnet')) {
+      return 295 + datedPenalty;
+    }
+    if (lower === 'claude-3-7-sonnet-latest' || lower.startsWith('claude-3-7-sonnet')) {
+      return 290 + datedPenalty;
+    }
+    if (lower.includes('claude-sonnet-4')) return 270 + datedPenalty;
+    if (lower.includes('haiku')) return 250 + datedPenalty;
+    if (lower.includes('sonnet')) return 240 + datedPenalty;
+    if (lower.includes('opus')) return 50 + datedPenalty;
+    return 80 + datedPenalty;
   }
 
   if (kind === 'groq') {
-    if (lower === 'llama-3.3-70b-versatile') return 190;
-    if (lower.includes('llama-4')) return 180;
-    if (lower === 'llama-3.1-8b-instant') return 170;
-    return 60;
+    if (lower === 'llama-3.3-70b-versatile') return 300;
+    if (lower === 'llama-3.1-8b-instant') return 295;
+    if (lower === 'meta-llama/llama-4-scout-17b-16e-instruct') return 290;
+    if (lower.includes('llama-4')) return 240;
+    if (lower.includes('llama-3.3')) return 220;
+    if (lower.includes('llama-3.1')) return 200;
+    return 80;
   }
 
   if (kind === 'deepseek') {
-    if (lower === 'deepseek-chat') return 190;
-    if (lower === 'deepseek-reasoner') return 180;
+    if (lower === 'deepseek-chat') return 300;
+    if (lower === 'deepseek-reasoner') return 290;
     return 60;
   }
 
   if (kind === 'openrouter') {
-    if (lower === 'anthropic/claude-3.5-sonnet') return 185;
+    // Prioritize genuine :free models available to every free OpenRouter user
+    if (lower.endsWith(':free')) {
+      if (lower.includes('llama-3.3-70b')) return 300;
+      if (lower.includes('deepseek-r1') || lower.includes('deepseek-chat')) return 295;
+      if (lower.includes('gemma-3-27b') || lower.includes('gemini')) return 290;
+      return 260;
+    }
     if (lower === 'openai/gpt-4o-mini') return 180;
-    if (lower.includes('gemini-3')) return 175;
-    return 60;
+    if (lower === 'anthropic/claude-3.5-sonnet') return 170;
+    return 50;
   }
 
   return 50;
 }
 
 /**
- * Filters out non-chat (image/embedding/audio/video) and deprecated models and ranks
- * the newest, most reliable text-chat models first.
+ * Filters out non-chat (image/embedding/audio/video) and deprecated models, ranks
+ * the newest free-plan-accessible text-chat models first, and caps to maxCount (default 3).
  */
 export function rankAndFilterModels(
   kind: ModelFamilyKind,
-  rawModels: string[]
+  rawModels: string[],
+  maxCount = MAX_MODELS_PER_CONNECTOR
 ): string[] {
   const unique = Array.from(
     new Set(rawModels.map((m) => normalizeModelId(m)).filter(Boolean))
@@ -235,18 +270,17 @@ export function rankAndFilterModels(
   });
 
   if (filtered.length > 0) {
-    return [...filtered].sort(
-      (a, b) => scoreModelForRanking(kind, b) - scoreModelForRanking(kind, a)
-    );
+    return [...filtered]
+      .sort((a, b) => scoreModelForRanking(kind, b) - scoreModelForRanking(kind, a))
+      .slice(0, maxCount);
   }
 
   const defaults = LATEST_DEFAULTS_BY_KIND[kind] ?? [];
   if (defaults.length > 0) {
-    return [...defaults];
+    return defaults.slice(0, maxCount);
   }
 
-  const nonImageFallback = unique.filter((id) => !isNonChatModel(id));
-  return nonImageFallback;
+  return unique.filter((id) => !isNonChatModel(id)).slice(0, maxCount);
 }
 
 /**
@@ -275,7 +309,7 @@ export function getFallbackModelsForProvider(
     }
   }
 
-  for (const m of rankAndFilterModels(kind, availableModels)) {
+  for (const m of rankAndFilterModels(kind, availableModels, 10)) {
     if (m !== cleanCurrent && !isNonChatModel(m) && !candidates.includes(m)) {
       candidates.push(m);
     }

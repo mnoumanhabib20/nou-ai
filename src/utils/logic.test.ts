@@ -93,7 +93,9 @@ test('shouldFailoverStatus detects 429, 402, 503 and quota/token errors', () => 
   assert.equal(shouldFailoverStatus(429), true);
   assert.equal(shouldFailoverStatus(402), true);
   assert.equal(shouldFailoverStatus(503), true);
+  assert.equal(shouldFailoverStatus(403, 'Model access restricted for current tier'), true);
   assert.equal(shouldFailoverStatus(400, 'RESOURCE_EXHAUSTED quota limit'), true);
+  assert.equal(shouldFailoverStatus(400, 'Your credit balance is too low to access API'), true);
   assert.equal(shouldFailoverStatus(401, 'Invalid API key'), false);
 });
 
@@ -282,6 +284,8 @@ test('detectAutoToolMode auto-routes prompts from Standard Chat and respects man
   assert.equal(detectAutoToolMode('Create a personal portfolio website landing page', 'general'), 'create-website');
   assert.equal(detectAutoToolMode('Take a 10 MCQ quiz on thermodynamics', 'general'), 'take-quiz');
   assert.equal(detectAutoToolMode('Give me short questions on chemical bonding', 'general'), 'take-quiz');
+  assert.equal(detectAutoToolMode('Create simple image of a Bird sitting on Peak of Mountain.', 'general'), 'create-image');
+  assert.equal(detectAutoToolMode('Create an image gallery web app', 'general'), 'create-app');
   assert.equal(detectAutoToolMode('Explain Newton second law simply', 'general'), 'general');
   // Do not misclassify software unit test questions as interactive quiz mode
   assert.equal(detectAutoToolMode('How do I write unit tests in vitest?', 'general'), 'general');
@@ -599,6 +603,54 @@ test('modelResolver upgrades deprecated Gemini models, ranks latest models first
   );
   assert.ok(!textFallbackChain.includes('gemini-3.1-flash-image'));
   assert.ok(textFallbackChain.includes('gemini-3.1-flash-lite'));
+
+  // Capped to 3 latest free-tier models per connector across Gemini, OpenAI, Anthropic, and OpenRouter
+  const geminiTop3 = rankAndFilterModels('gemini', [
+    'gemini-3.8-flash',
+    'gemini-4-hydrogen',
+    'gemini-3.1-flash-lite',
+    'gemini-4-neon',
+    'gemini-4-argon',
+    'gemini-3.1-pro-preview-customtools',
+    'gemini-3.1-flash-image-preview',
+    'gemini-3.7-flash',
+  ]);
+  assert.deepEqual(geminiTop3, ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+
+  const openaiTop3 = rankAndFilterModels('openai', [
+    'gpt-4o-2024-08-06',
+    'o1-pro',
+    'gpt-4o-mini',
+    'gpt-4.1-mini',
+    'gpt-4.1-nano',
+    'gpt-4o',
+    'dall-e-3',
+    'gpt-4o-search-preview',
+  ]);
+  assert.deepEqual(openaiTop3, ['gpt-4o-mini', 'gpt-4.1-mini', 'gpt-4.1-nano']);
+
+  const claudeTop3 = rankAndFilterModels('anthropic', [
+    'claude-3-opus-20240229',
+    'claude-3-5-haiku-latest',
+    'claude-3-5-sonnet-latest',
+    'claude-3-7-sonnet-latest',
+    'claude-sonnet-4-20250514',
+  ]);
+  assert.deepEqual(claudeTop3, [
+    'claude-3-5-haiku-latest',
+    'claude-3-5-sonnet-latest',
+    'claude-3-7-sonnet-latest',
+  ]);
+
+  const openrouterTop3 = rankAndFilterModels('openrouter', [
+    'openai/gpt-4o',
+    'anthropic/claude-3.5-sonnet',
+    'meta-llama/llama-3.3-70b-instruct:free',
+    'deepseek/deepseek-r1:free',
+    'google/gemma-3-27b-it:free',
+  ]);
+  assert.equal(openrouterTop3.length, 3);
+  assert.ok(openrouterTop3.every((m) => m.endsWith(':free')));
 });
 
 test('endpointResolver normalizes base URLs, prevents /v1/v1 or /models/models, and handles 405 fallback & nested errors', () => {

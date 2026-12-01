@@ -19,6 +19,7 @@ import {
   getFallbackModelsForProvider,
   isModelUnavailableError,
   isNonChatModel,
+  MAX_MODELS_PER_CONNECTOR,
   rankAndFilterModels,
   upgradeDeprecatedModel,
   type ModelFamilyKind,
@@ -1146,10 +1147,11 @@ export async function streamWithAutoFailover(
 
         const canRetrySameProviderModel =
           !streamedAnyToken &&
+          status !== 401 &&
           (isModelUnavailableError(status, message) ||
             shouldFailoverStatus(status, message) ||
-            ((candidate.familyKind === 'gemini' || candidate.familyKind === 'gemini-server') &&
-              (status === 404 || status === 503 || status === 504)));
+            status === 0 ||
+            status >= 400);
 
         if (canRetrySameProviderModel) {
           const fallbackModels = getFallbackModelsForProvider(
@@ -1177,10 +1179,9 @@ export async function streamWithAutoFailover(
         }
 
         const hasNextCandidate = i < queue.length - 1;
-        const canFailoverProvider =
-          !streamedAnyToken &&
-          hasNextCandidate &&
-          (shouldFailoverStatus(status, message) || candidate.providerId === 'gemini-server');
+        // Unrestricted cross-provider failover (e.g., Gemini -> Claude -> OpenAI -> Groq -> OpenRouter):
+        // whenever a provider fails or has 0 credits/quota before output starts, shift to the next connected provider.
+        const canFailoverProvider = !streamedAnyToken && hasNextCandidate;
 
         if (canFailoverProvider) {
           if (!initialAttempt) {
@@ -1273,7 +1274,11 @@ export async function testProviderApiKey(
       const rawModels = (data.models ?? [])
         .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
         .map((m) => m.name.replace(/^models\//, ''));
-      const models = rankAndFilterModels('gemini', rawModels).slice(0, 15);
+      const models = rankAndFilterModels(
+        'gemini',
+        rawModels,
+        MAX_MODELS_PER_CONNECTOR
+      );
       return {
         valid: true,
         models: models.length > 0 ? models : PROVIDERS.gemini.availableModels.map((m) => m.id),
@@ -1314,8 +1319,9 @@ export async function testProviderApiKey(
       const data = (await res.json()) as { data?: Array<{ id: string }> };
       const models = rankAndFilterModels(
         'anthropic',
-        (data.data ?? []).map((m) => m.id)
-      ).slice(0, 15);
+        (data.data ?? []).map((m) => m.id),
+        MAX_MODELS_PER_CONNECTOR
+      );
       return {
         valid: true,
         models: models.length > 0 ? models : PROVIDERS.anthropic.availableModels.map((m) => m.id),
@@ -1410,8 +1416,9 @@ export async function testProviderApiKey(
       const data = (await res.json()) as { data?: Array<{ id: string }> };
       const models = rankAndFilterModels(
         provider,
-        (data.data ?? []).map((m) => m.id)
-      ).slice(0, 20);
+        (data.data ?? []).map((m) => m.id),
+        MAX_MODELS_PER_CONNECTOR
+      );
       return {
         valid: true,
         models: models.length > 0 ? models : PROVIDERS[provider].availableModels.map((m) => m.id),
@@ -1469,7 +1476,7 @@ export async function testCustomEndpoint(params: {
       const rawModels = (data.models ?? [])
         .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
         .map((m) => m.name.replace(/^models\//, ''));
-      const models = rankAndFilterModels('gemini', rawModels).slice(0, 20);
+      const models = rankAndFilterModels('gemini', rawModels, MAX_MODELS_PER_CONNECTOR);
       return {
         valid: true,
         models:
@@ -1556,12 +1563,15 @@ export async function testCustomEndpoint(params: {
       const data = (await res.json()) as { data?: Array<{ id: string }> };
       const models = rankAndFilterModels(
         'anthropic',
-        (data.data ?? []).map((m) => m.id)
-      ).slice(0, 20);
+        (data.data ?? []).map((m) => m.id),
+        MAX_MODELS_PER_CONNECTOR
+      );
       return {
         valid: true,
         models:
-          models.length > 0 ? models : ['claude-3-5-sonnet-latest', 'claude-3-5-haiku-latest'],
+          models.length > 0
+            ? models
+            : PROVIDERS.anthropic.availableModels.map((m) => m.id),
         latencyMs: Math.round(performance.now() - start),
       };
     }
@@ -1655,8 +1665,9 @@ export async function testCustomEndpoint(params: {
       : 'openai-compatible';
     const models = rankAndFilterModels(
       inferredKind,
-      (data.data ?? []).map((m) => m.id)
-    ).slice(0, 25);
+      (data.data ?? []).map((m) => m.id),
+      MAX_MODELS_PER_CONNECTOR
+    );
     return {
       valid: true,
       models,
@@ -1675,93 +1686,244 @@ export function attachmentsHaveImages(attachments: Attachment[]): boolean {
   return attachments.some((a) => a.kind === 'image');
 }
 
+export interface ImageProviderEndpoint {
+  id: string;
+  label: string;
+  baseUrl: string;
+  apiKey: string;
+}
+
+const GEMINI_IMAGE_MODELS = [
+  'gemini-2.5-flash-image',
+  'gemini-3.1-flash-image-preview',
+  'gemini-3.1-flash-image',
+  'gemini-3.1-flash-lite-image',
+  'gemini-nano-banana-2.1',
+] as const;
+
 export async function generateWorkspaceImage(params: {
   prompt: string;
   byokGeminiKey?: string;
+  allowServerOwnerGemini?: boolean;
+  openaiEndpoints?: ImageProviderEndpoint[];
   signal?: AbortSignal;
 }): Promise<{
   images: Array<{ dataUrl: string; mimeType: string }>;
   text: string;
+  providerUsed: string;
   modelUsed: string;
+  failoverNotice?: FailoverNotice;
   groundingSources: GroundingSource[];
 }> {
-  const idToken = await getFirebaseIdToken();
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (idToken) headers.Authorization = `Bearer ${idToken}`;
-  if (params.byokGeminiKey) headers['x-gemini-api-key'] = params.byokGeminiKey;
+  let lastErrorMessage = 'Image generation failed.';
+  let firstAttempt: { provider: string; model: string; reason: string } | null = null;
 
-  const res = await fetch('/api/gemini/generate-image', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ prompt: params.prompt }),
-    signal: params.signal,
-  });
+  // 1. Try backend Gemini image route when server key or BYOK Gemini key is present
+  if (params.allowServerOwnerGemini || params.byokGeminiKey) {
+    try {
+      const idToken = await getFirebaseIdToken();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (idToken) headers.Authorization = `Bearer ${idToken}`;
+      if (params.byokGeminiKey) headers['x-gemini-api-key'] = params.byokGeminiKey;
 
-  const ct = res.headers.get('content-type') || '';
-  if ((res.status === 404 || ct.includes('text/html')) && params.byokGeminiKey) {
-    // Direct client fallback for static GitHub Pages deployments with BYOK Gemini key
-    const directRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite-image:generateContent?key=${encodeURIComponent(
-        params.byokGeminiKey
-      )}`,
-      {
+      const res = await fetch('/api/gemini/generate-image', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: params.prompt }] }],
-          generationConfig: { responseModalities: ['IMAGE', 'TEXT'] },
-        }),
+        headers,
+        body: JSON.stringify({ prompt: params.prompt }),
         signal: params.signal,
-      }
-    );
-    if (!directRes.ok) {
-      const errText = await directRes.text().catch(() => directRes.statusText);
-      throw new Error(errText || 'Direct Gemini image generation failed.');
-    }
-    const directJson = (await directRes.json()) as {
-      candidates?: Array<{
-        content?: {
-          parts?: Array<{ text?: string; inlineData?: { data?: string; mimeType?: string } }>;
+      });
+
+      const ct = res.headers.get('content-type') || '';
+      const isStaticHost = res.status === 404 || ct.includes('text/html');
+      if (res.ok && !isStaticHost) {
+        const data = (await res.json()) as {
+          images?: Array<{ dataUrl: string; mimeType: string }>;
+          text?: string;
+          modelUsed?: string;
+          groundingSources?: GroundingSource[];
         };
-      }>;
-    };
-    const parts = directJson.candidates?.[0]?.content?.parts ?? [];
-    const images: Array<{ dataUrl: string; mimeType: string }> = [];
-    const texts: string[] = [];
-    for (const p of parts) {
-      if (p.inlineData?.data) {
-        const mime = p.inlineData.mimeType || 'image/png';
-        images.push({ mimeType: mime, dataUrl: `data:${mime};base64,${p.inlineData.data}` });
-      } else if (p.text) {
-        texts.push(p.text);
+        if (data.images && data.images.length > 0) {
+          return {
+            images: data.images,
+            text: data.text ?? '',
+            providerUsed: params.allowServerOwnerGemini ? 'gemini-server' : 'gemini',
+            modelUsed: data.modelUsed || GEMINI_IMAGE_MODELS[0],
+            groundingSources: data.groundingSources ?? [],
+          };
+        }
+      } else if (!isStaticHost) {
+        const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
+        lastErrorMessage = errJson?.error || `Gemini image returned HTTP ${res.status}`;
+        firstAttempt = {
+          provider: params.allowServerOwnerGemini ? 'gemini-server' : 'gemini',
+          model: GEMINI_IMAGE_MODELS[0],
+          reason: describeFailoverReason('Gemini Image', res.status, lastErrorMessage),
+        };
+      }
+    } catch (err: unknown) {
+      if (params.signal?.aborted) throw err;
+      lastErrorMessage = err instanceof Error ? err.message : lastErrorMessage;
+    }
+  }
+
+  // 2. Direct client Gemini image model cascade (static host or server fallback)
+  if (params.byokGeminiKey) {
+    for (const modelId of GEMINI_IMAGE_MODELS) {
+      try {
+        const directRes = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+            modelId
+          )}:generateContent?key=${encodeURIComponent(params.byokGeminiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [{ role: 'user', parts: [{ text: params.prompt }] }],
+              generationConfig: { responseModalities: ['IMAGE', 'TEXT'] },
+            }),
+            signal: params.signal,
+          }
+        );
+
+        if (!directRes.ok) {
+          const errText = await directRes.text().catch(() => directRes.statusText);
+          lastErrorMessage = extractUpstreamErrorMessage(errText, directRes.status, 'Gemini');
+          if (!firstAttempt) {
+            firstAttempt = {
+              provider: 'gemini',
+              model: modelId,
+              reason: describeFailoverReason('Gemini', directRes.status, lastErrorMessage),
+            };
+          }
+          continue;
+        }
+
+        const directJson = (await directRes.json()) as {
+          candidates?: Array<{
+            content?: {
+              parts?: Array<{ text?: string; inlineData?: { data?: string; mimeType?: string } }>;
+            };
+          }>;
+        };
+        const parts = directJson.candidates?.[0]?.content?.parts ?? [];
+        const images: Array<{ dataUrl: string; mimeType: string }> = [];
+        const texts: string[] = [];
+        for (const p of parts) {
+          if (p.inlineData?.data) {
+            const mime = p.inlineData.mimeType || 'image/png';
+            images.push({ mimeType: mime, dataUrl: `data:${mime};base64,${p.inlineData.data}` });
+          } else if (p.text) {
+            texts.push(p.text);
+          }
+        }
+        if (images.length > 0) {
+          return {
+            images,
+            text: texts.join('\n').trim(),
+            providerUsed: 'gemini',
+            modelUsed: modelId,
+            failoverNotice: firstAttempt
+              ? {
+                  fromProvider: firstAttempt.provider,
+                  fromModel: firstAttempt.model,
+                  toProvider: 'gemini',
+                  toModel: modelId,
+                  reason: firstAttempt.reason,
+                  occurredAt: Date.now(),
+                }
+              : undefined,
+            groundingSources: [],
+          };
+        }
+      } catch (err: unknown) {
+        if (params.signal?.aborted) throw err;
+        lastErrorMessage = err instanceof Error ? err.message : lastErrorMessage;
       }
     }
-    if (images.length === 0) throw new Error('No image was returned.');
-    return {
-      images,
-      text: texts.join('\n').trim(),
-      modelUsed: 'gemini-3.1-flash-lite-image',
-      groundingSources: [],
-    };
   }
 
-  if (!res.ok) {
-    const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(errJson?.error || `Image generation returned HTTP ${res.status}`);
+  // 3. Cross-provider fallback to connected OpenAI / OpenAI-compatible image endpoints
+  for (const ep of params.openaiEndpoints ?? []) {
+    const cleanBase = normalizeEndpointBaseUrl(ep.baseUrl);
+    if (!cleanBase || !ep.apiKey.trim()) continue;
+    for (const imgModel of ['gpt-image-1', 'dall-e-3']) {
+      try {
+        const body = {
+          model: imgModel,
+          prompt: params.prompt,
+          n: 1,
+          size: '1024x1024',
+          ...(imgModel === 'dall-e-3' ? { response_format: 'b64_json' } : {}),
+        };
+        const headers = { Authorization: `Bearer ${ep.apiKey.trim()}` };
+        const res = await fetchWithStaticFallback(
+          '/api/llm/custom-proxy',
+          buildEndpointUrl(cleanBase, '/images/generations'),
+          {
+            baseUrl: cleanBase,
+            endpointPath: '/images/generations',
+            method: 'POST',
+            headers,
+            body,
+          },
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...headers,
+            },
+            body: JSON.stringify(body),
+            signal: params.signal,
+          }
+        );
+
+        if (!res.ok) {
+          const errText = await res.text().catch(() => res.statusText);
+          lastErrorMessage = extractUpstreamErrorMessage(errText, res.status, ep.label);
+          if (!firstAttempt) {
+            firstAttempt = {
+              provider: ep.id,
+              model: imgModel,
+              reason: describeFailoverReason(ep.label, res.status, lastErrorMessage),
+            };
+          }
+          continue;
+        }
+
+        const data = (await res.json()) as {
+          data?: Array<{ b64_json?: string; url?: string }>;
+        };
+        const firstImg = data.data?.[0];
+        const dataUrl = firstImg?.b64_json
+          ? `data:image/png;base64,${firstImg.b64_json}`
+          : firstImg?.url;
+        if (dataUrl) {
+          return {
+            images: [{ dataUrl, mimeType: 'image/png' }],
+            text: '',
+            providerUsed: ep.id,
+            modelUsed: imgModel,
+            failoverNotice: firstAttempt
+              ? {
+                  fromProvider: firstAttempt.provider,
+                  fromModel: firstAttempt.model,
+                  toProvider: ep.id,
+                  toModel: imgModel,
+                  reason: firstAttempt.reason,
+                  occurredAt: Date.now(),
+                }
+              : undefined,
+            groundingSources: [],
+          };
+        }
+      } catch (err: unknown) {
+        if (params.signal?.aborted) throw err;
+        lastErrorMessage = err instanceof Error ? err.message : lastErrorMessage;
+      }
+    }
   }
 
-  const data = (await res.json()) as {
-    images: Array<{ dataUrl: string; mimeType: string }>;
-    text?: string;
-    modelUsed?: string;
-    groundingSources?: GroundingSource[];
-  };
-  return {
-    images: data.images ?? [],
-    text: data.text ?? '',
-    modelUsed: data.modelUsed || 'gemini-nano-banana-2.1',
-    groundingSources: data.groundingSources ?? [],
-  };
+  throw new Error(lastErrorMessage);
 }
 
 export async function generateWorkspaceVideo(params: {
