@@ -6,7 +6,7 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(({ command }) => {
   return {
-    base: command === 'build' ? process.env.VITE_BASE_PATH || '/nou-ai/' : '/',
+    base: command === 'build' ? process.env.VITE_BASE_PATH || './' : '/',
     plugins: [
       react(),
       tailwindcss(),

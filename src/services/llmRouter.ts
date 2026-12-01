@@ -1169,10 +1169,10 @@ export async function testProviderApiKey(
     }
 
     if (provider === 'anthropic') {
-      const res = await fetch('/api/llm/proxy', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const res = await fetchWithStaticFallback(
+        '/api/llm/proxy',
+        `${DIRECT_PROVIDER_BASES.anthropic}/models`,
+        {
           provider: 'anthropic',
           endpointPath: '/models',
           method: 'GET',
@@ -1180,8 +1180,16 @@ export async function testProviderApiKey(
             'x-api-key': trimmedKey,
             'anthropic-version': '2023-06-01',
           },
-        }),
-      });
+        },
+        {
+          method: 'GET',
+          headers: {
+            'x-api-key': trimmedKey,
+            'anthropic-version': '2023-06-01',
+            'anthropic-dangerous-direct-browser-access': 'true',
+          },
+        }
+      );
       if (!res.ok) {
         return { valid: false, models: [], error: `Anthropic returned HTTP ${res.status}` };
       }
@@ -1200,18 +1208,25 @@ export async function testProviderApiKey(
       provider === 'openrouter' ||
       provider === 'deepseek'
     ) {
-      const res = await fetch('/api/llm/proxy', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const directBase = DIRECT_PROVIDER_BASES[provider];
+      const res = await fetchWithStaticFallback(
+        '/api/llm/proxy',
+        `${directBase}/models`,
+        {
           provider,
           endpointPath: '/models',
           method: 'GET',
           headers: {
             Authorization: `Bearer ${trimmedKey}`,
           },
-        }),
-      });
+        },
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${trimmedKey}`,
+          },
+        }
+      );
       if (!res.ok) {
         return { valid: false, models: [], error: `Provider returned HTTP ${res.status}` };
       }
@@ -1277,10 +1292,10 @@ export async function testCustomEndpoint(params: {
     }
 
     if (params.protocol === 'anthropic') {
-      const res = await fetch('/api/llm/custom-proxy', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const res = await fetchWithStaticFallback(
+        '/api/llm/custom-proxy',
+        `${cleanBase}/models`,
+        {
           baseUrl: cleanBase,
           endpointPath: '/models',
           method: 'GET',
@@ -1288,8 +1303,16 @@ export async function testCustomEndpoint(params: {
             'x-api-key': trimmedKey,
             'anthropic-version': '2023-06-01',
           },
-        }),
-      });
+        },
+        {
+          method: 'GET',
+          headers: {
+            'x-api-key': trimmedKey,
+            'anthropic-version': '2023-06-01',
+            'anthropic-dangerous-direct-browser-access': 'true',
+          },
+        }
+      );
       if (!res.ok) {
         return {
           valid: false,
@@ -1307,18 +1330,24 @@ export async function testCustomEndpoint(params: {
       };
     }
 
-    const res = await fetch('/api/llm/custom-proxy', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    const res = await fetchWithStaticFallback(
+      '/api/llm/custom-proxy',
+      `${cleanBase}/models`,
+      {
         baseUrl: cleanBase,
         endpointPath: '/models',
         method: 'GET',
         headers: {
           Authorization: `Bearer ${trimmedKey}`,
         },
-      }),
-    });
+      },
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${trimmedKey}`,
+        },
+      }
+    );
 
     if (!res.ok) {
       const errJson = await res.json().catch(() => null) as { error?: string } | null;
