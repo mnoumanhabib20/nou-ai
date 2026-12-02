@@ -82,7 +82,7 @@ import type {
   ToolModeId,
 } from '../types';
 import { buildShareableChatUrl } from '../utils/chatUrlRouter';
-import { estimateTokens, formatCompactTokens } from '../utils/contextGuard';
+import { estimateTokens } from '../utils/contextGuard';
 import { formatBytes, parseUploadedFile } from '../utils/fileParser';
 import {
   buildQuizPromptInstruction,
@@ -91,11 +91,7 @@ import {
   parseQuizFromContent,
   stripQuizJsonBlock,
 } from '../utils/quizParser';
-import {
-  classifyQuotaError,
-  formatProviderQuotaSummary,
-  hasRealNumericQuota,
-} from '../utils/quotaDisplay';
+import { classifyQuotaError } from '../utils/quotaDisplay';
 import { buildGlobalTrainingPromptBlock } from '../utils/crossChatMemory';
 import {
   getProviderChoiceValue,
@@ -157,21 +153,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const driveFolders = useWorkspaceStore((s) => s.driveFolders);
   const integrations = useWorkspaceStore((s) => s.integrations);
   const customInstructions = useWorkspaceStore((s) => s.customInstructions);
-  const workspaceTokensUsed = useWorkspaceStore((s) => s.workspaceTokensUsed);
-  const workspaceQuotaStatus = useWorkspaceStore((s) => s.workspaceQuotaStatus);
-  const workspaceQuotaMessage = useWorkspaceStore((s) => s.workspaceQuotaMessage);
-  const workspaceRateLimitRemainingTokens = useWorkspaceStore(
-    (s) => s.workspaceRateLimitRemainingTokens
-  );
-  const workspaceRateLimitLimitTokens = useWorkspaceStore(
-    (s) => s.workspaceRateLimitLimitTokens
-  );
-  const workspaceRateLimitRemainingRequests = useWorkspaceStore(
-    (s) => s.workspaceRateLimitRemainingRequests
-  );
-  const workspaceRateLimitLimitRequests = useWorkspaceStore(
-    (s) => s.workspaceRateLimitLimitRequests
-  );
 
   const setSidebarOpen = useWorkspaceStore((s) => s.setSidebarOpen);
   const setActiveArtifactId = useWorkspaceStore((s) => s.setActiveArtifactId);
@@ -406,169 +387,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       },
     });
   }, [decryptedKeys, decryptedCustomKeys, customList, updateProviderQuotaStatus]);
-
-  // Compute Real Provider Credits / Live Rate-Limit Status (never fabricated numbers)
-  const quotaHeaderSummary = useMemo(() => {
-    if (!hasAnyConfiguredKey) {
-      return {
-        providerLabel: 'No Key Configured',
-        usedTokens: 0,
-        summary: null,
-      };
-    }
-
-    const buildForBuiltIn = (pid: ProviderId) => {
-      if (pid === 'gemini-server' && serverOwnerAuthorized) {
-        return {
-          providerLabel: 'Owner Gemini',
-          usedTokens: workspaceTokensUsed,
-          summary: formatProviderQuotaSummary({
-            providerId: 'gemini-server',
-            providerLabel: 'Owner Gemini',
-            usedTokens: workspaceTokensUsed,
-            quotaStatus: workspaceQuotaStatus,
-            quotaMessage: workspaceQuotaMessage,
-            realRateLimitRemainingTokens: workspaceRateLimitRemainingTokens,
-            realRateLimitLimitTokens: workspaceRateLimitLimitTokens,
-            realRateLimitRemainingRequests: workspaceRateLimitRemainingRequests,
-            realRateLimitLimitRequests: workspaceRateLimitLimitRequests,
-          }),
-        };
-      }
-      const entry = storedKeys[pid];
-      if (!entry) return null;
-      const used = entry.tokensUsed ?? 0;
-      const label = PROVIDERS[pid].shortName;
-      return {
-        providerLabel: label,
-        usedTokens: used,
-        summary: formatProviderQuotaSummary({
-          providerId: pid,
-          providerLabel: label,
-          usedTokens: used,
-          quotaStatus: entry.quotaStatus,
-          quotaMessage: entry.quotaMessage,
-          realCreditsUsd: entry.realCreditsUsd,
-          realRateLimitRemainingTokens: entry.realRateLimitRemainingTokens,
-          realRateLimitLimitTokens: entry.realRateLimitLimitTokens,
-          realRateLimitRemainingRequests: entry.realRateLimitRemainingRequests,
-          realRateLimitLimitRequests: entry.realRateLimitLimitRequests,
-        }),
-      };
-    };
-
-    const buildForCustom = (endpointId: string) => {
-      const ep = customEndpoints[endpointId];
-      if (!ep) return null;
-      const used = ep.tokensUsed ?? 0;
-      return {
-        providerLabel: ep.name,
-        usedTokens: used,
-        summary: formatProviderQuotaSummary({
-          providerId: ep.id,
-          providerLabel: ep.name,
-          usedTokens: used,
-          quotaStatus: ep.quotaStatus,
-          quotaMessage: ep.quotaMessage,
-          realCreditsUsd: ep.realCreditsUsd,
-          realRateLimitRemainingTokens: ep.realRateLimitRemainingTokens,
-          realRateLimitLimitTokens: ep.realRateLimitLimitTokens,
-          realRateLimitRemainingRequests: ep.realRateLimitRemainingRequests,
-          realRateLimitLimitRequests: ep.realRateLimitLimitRequests,
-        }),
-      };
-    };
-
-    const parsedSelection = parseSelectionMode(activeChat.selectedMode);
-
-    if (parsedSelection.kind === 'custom') {
-      const res = buildForCustom(parsedSelection.endpointId);
-      if (res) return res;
-    }
-
-    if (parsedSelection.kind === 'builtin') {
-      const res = buildForBuiltIn(parsedSelection.providerId);
-      if (res) return res;
-    }
-
-    // In Auto mode: first prefer whichever configured provider responded most recently in this chat,
-    // or any configured provider with real numeric credits / rate-limit telemetry.
-    const lastAssistant = [...activeChat.messages]
-      .reverse()
-      .find((m) => m.role === 'assistant' && !m.isError && m.providerUsed);
-    if (lastAssistant?.providerUsed) {
-      const lastPid = lastAssistant.providerUsed;
-      if (customEndpoints[lastPid]) {
-        const res = buildForCustom(lastPid);
-        if (res) return res;
-      }
-      if (
-        (lastPid === 'gemini-server' && serverOwnerAuthorized) ||
-        storedKeys[lastPid as ProviderId]
-      ) {
-        const res = buildForBuiltIn(lastPid as ProviderId);
-        if (res) return res;
-      }
-    }
-
-    // Next prefer any provider that actually exposes real numeric remaining balance/limits
-    const numericBuiltIn = priorityOrder.find((p) => {
-      if (p === 'gemini-server') {
-        return (
-          serverOwnerAuthorized &&
-          hasRealNumericQuota({
-            realRateLimitRemainingTokens: workspaceRateLimitRemainingTokens,
-            realRateLimitRemainingRequests: workspaceRateLimitRemainingRequests,
-          })
-        );
-      }
-      return Boolean(storedKeys[p] && hasRealNumericQuota(storedKeys[p]));
-    });
-    if (numericBuiltIn) {
-      const res = buildForBuiltIn(numericBuiltIn);
-      if (res) return res;
-    }
-    const numericCustom = customList.find((ep) => hasRealNumericQuota(ep));
-    if (numericCustom) {
-      const res = buildForCustom(numericCustom.id);
-      if (res) return res;
-    }
-
-    const firstBuiltIn = priorityOrder.find((p) =>
-      p === 'gemini-server' ? serverOwnerAuthorized : Boolean(storedKeys[p])
-    );
-    if (firstBuiltIn) {
-      const res = buildForBuiltIn(firstBuiltIn);
-      if (res) return res;
-    }
-
-    if (customList.length > 0) {
-      const res = buildForCustom(customList[0].id);
-      if (res) return res;
-    }
-
-    return {
-      providerLabel: 'No Key Configured',
-      usedTokens: 0,
-      summary: null,
-    };
-  }, [
-    hasAnyConfiguredKey,
-    activeChat.selectedMode,
-    activeChat.messages,
-    priorityOrder,
-    storedKeys,
-    customEndpoints,
-    customList,
-    serverOwnerAuthorized,
-    workspaceTokensUsed,
-    workspaceQuotaStatus,
-    workspaceQuotaMessage,
-    workspaceRateLimitRemainingTokens,
-    workspaceRateLimitLimitTokens,
-    workspaceRateLimitRemainingRequests,
-    workspaceRateLimitLimitRequests,
-  ]);
 
   const availableModelChoices = useMemo(() => {
     const items: Array<{ value: string; label: string }> = [
@@ -1612,68 +1430,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   <span>K</span>
                 </button>
               )}
-
-              {/* Real Provider Credits / Live Quota Status */}
-              <button
-                type="button"
-                id="header-quota-pill"
-                onClick={() => setApiKeyModalOpen(true)}
-                title={
-                  quotaHeaderSummary.summary?.tooltip ||
-                  `${quotaHeaderSummary.providerLabel} · Click to manage API keys and live quota`
-                }
-                className="inline-flex items-center gap-1.5 sm:gap-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2 sm:px-2.5 py-1 text-[11px] sm:text-xs text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 tabular-nums whitespace-nowrap shrink-0 transition-colors"
-              >
-                {hasAnyConfiguredKey && quotaHeaderSummary.summary ? (
-                  <>
-                    <span className="hidden sm:inline">
-                      Used:{' '}
-                      <strong className="font-semibold text-zinc-900 dark:text-zinc-100">
-                        {formatCompactTokens(quotaHeaderSummary.usedTokens)}
-                      </strong>
-                    </span>
-                    <span className="hidden sm:inline text-zinc-400" aria-hidden="true">
-                      ·
-                    </span>
-                    <span className="sm:hidden">
-                      <strong
-                        className={`font-semibold ${
-                          quotaHeaderSummary.summary.tone === 'rose'
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : quotaHeaderSummary.summary.tone === 'amber'
-                            ? 'text-amber-600 dark:text-amber-400'
-                            : quotaHeaderSummary.summary.tone === 'emerald'
-                            ? 'text-emerald-700 dark:text-emerald-400'
-                            : 'text-zinc-700 dark:text-zinc-200'
-                        }`}
-                      >
-                        {quotaHeaderSummary.summary.mobileText}
-                      </strong>
-                    </span>
-                    <span className="hidden sm:inline">
-                      <strong
-                        className={`font-semibold ${
-                          quotaHeaderSummary.summary.tone === 'rose'
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : quotaHeaderSummary.summary.tone === 'amber'
-                            ? 'text-amber-600 dark:text-amber-400'
-                            : quotaHeaderSummary.summary.tone === 'emerald'
-                            ? 'text-emerald-700 dark:text-emerald-400'
-                            : 'text-zinc-700 dark:text-zinc-200'
-                        }`}
-                      >
-                        {quotaHeaderSummary.summary.primaryText}
-                      </strong>
-                    </span>
-                  </>
-                ) : (
-                  <span className="inline-flex items-center gap-1 font-medium text-amber-700 dark:text-amber-400">
-                    <KeyRound className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">Connect API Key</span>
-                    <span className="sm:hidden">Add Key</span>
-                  </span>
-                )}
-              </button>
 
               <button
                 type="button"

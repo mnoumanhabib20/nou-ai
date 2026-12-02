@@ -171,6 +171,30 @@ const VALID_THEMES = new Set<ThemePreference>(['system', 'light', 'dark']);
 const VALID_THINKING = new Set<ThinkingLevelOption>(['low', 'medium', 'high', 'astra']);
 const knownKeyringUids = new Set<string>();
 const knownChatDocKeys = new Set<string>();
+const inFlightDocWrites = new Map<string, Promise<unknown>>();
+
+async function serializeDocWrite<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const previous = inFlightDocWrites.get(key) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(task);
+  inFlightDocWrites.set(key, next);
+  try {
+    return await next;
+  } finally {
+    if (inFlightDocWrites.get(key) === next) {
+      inFlightDocWrites.delete(key);
+    }
+  }
+}
+
+function isFirestoreNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  const msg = (err as { message?: unknown }).message;
+  return (
+    code === 'not-found' ||
+    (typeof msg === 'string' && msg.toLowerCase().includes('no document to update'))
+  );
+}
 
 function sanitizeIntegrationsMeta(
   integrations?: Record<IntegrationId, IntegrationState>
@@ -379,27 +403,34 @@ export async function saveWorkspaceKeyringToFirestore(
     updatedAt: serverTimestamp(),
   });
 
-  try {
-    if (knownKeyringUids.has(uid)) {
-      await updateDoc(ref, mutableFields);
+  return serializeDocWrite(`keyring:${uid}`, async () => {
+    try {
+      if (knownKeyringUids.has(uid)) {
+        try {
+          await updateDoc(ref, mutableFields);
+          return true;
+        } catch (err) {
+          if (!isFirestoreNotFoundError(err)) throw err;
+          knownKeyringUids.delete(uid);
+        }
+      }
+      const existingSnap = await getDoc(ref);
+      if (existingSnap.exists()) {
+        knownKeyringUids.add(uid);
+        await updateDoc(ref, mutableFields);
+      } else {
+        await setDoc(ref, {
+          ...sanitized,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        knownKeyringUids.add(uid);
+      }
       return true;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, path);
     }
-    const existingSnap = await getDoc(ref);
-    if (existingSnap.exists()) {
-      knownKeyringUids.add(uid);
-      await updateDoc(ref, mutableFields);
-    } else {
-      await setDoc(ref, {
-        ...sanitized,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      knownKeyringUids.add(uid);
-    }
-    return true;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+  });
 }
 
 export function subscribeWorkspaceKeyring(
@@ -439,43 +470,50 @@ export async function saveChatToFirestore(uid: string, chat: ChatSession): Promi
 
   const path = `users/${uid}/chats/${chat.id}`;
   const ref = doc(db, 'users', uid, 'chats', chat.id);
-  const sanitized = sanitizeChatForWrite(uid, chat);
   const cacheKey = `${uid}:${chat.id}`;
 
-  const mutableFields = stripUndefinedDeep({
-    title: sanitized.title,
-    pinned: sanitized.pinned,
-    presetId: sanitized.presetId,
-    toolMode: sanitized.toolMode,
-    thinkingLevel: sanitized.thinkingLevel,
-    selectedMode: sanitized.selectedMode,
-    ...(sanitized.generationParams ? { generationParams: sanitized.generationParams } : {}),
-    messages: sanitized.messages,
-    clientUpdatedAt: sanitized.clientUpdatedAt,
-    updatedAt: serverTimestamp(),
-  });
+  return serializeDocWrite(`chat:${cacheKey}`, async () => {
+    const sanitized = sanitizeChatForWrite(uid, chat);
+    const mutableFields = stripUndefinedDeep({
+      title: sanitized.title,
+      pinned: sanitized.pinned,
+      presetId: sanitized.presetId,
+      toolMode: sanitized.toolMode,
+      thinkingLevel: sanitized.thinkingLevel,
+      selectedMode: sanitized.selectedMode,
+      ...(sanitized.generationParams ? { generationParams: sanitized.generationParams } : {}),
+      messages: sanitized.messages,
+      clientUpdatedAt: sanitized.clientUpdatedAt,
+      updatedAt: serverTimestamp(),
+    });
 
-  try {
-    if (knownChatDocKeys.has(cacheKey)) {
-      await updateDoc(ref, mutableFields);
+    try {
+      if (knownChatDocKeys.has(cacheKey)) {
+        try {
+          await updateDoc(ref, mutableFields);
+          return true;
+        } catch (err) {
+          if (!isFirestoreNotFoundError(err)) throw err;
+          knownChatDocKeys.delete(cacheKey);
+        }
+      }
+      const existingSnap = await getDoc(ref);
+      if (existingSnap.exists()) {
+        knownChatDocKeys.add(cacheKey);
+        await updateDoc(ref, mutableFields);
+      } else {
+        await setDoc(ref, {
+          ...sanitized,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        knownChatDocKeys.add(cacheKey);
+      }
       return true;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, path);
     }
-    const existingSnap = await getDoc(ref);
-    if (existingSnap.exists()) {
-      knownChatDocKeys.add(cacheKey);
-      await updateDoc(ref, mutableFields);
-    } else {
-      await setDoc(ref, {
-        ...sanitized,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      knownChatDocKeys.add(cacheKey);
-    }
-    return true;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+  });
 }
 
 export async function deleteChatFromFirestore(uid: string, chatId: string): Promise<void> {
