@@ -53,6 +53,17 @@ import {
   rankAndFilterModels,
   upgradeDeprecatedModel,
 } from './modelResolver.ts';
+import {
+  buildCandidateQueue,
+  formatLockedProviderError,
+  getProviderChoiceValue,
+  isQuotaOrCreditExhaustedError,
+  parseSelectionMode,
+} from './providerRouting.ts';
+import {
+  decryptKeyringPayload,
+  encryptKeyringPayload,
+} from '../../server/keyringStore.ts';
 import type { ArtifactVersion, ChatMessage, ChatSession, CustomInstructionItem } from '../types/index.ts';
 
 test('estimateTokens estimates ~4 chars per token', () => {
@@ -709,3 +720,136 @@ test('endpointResolver normalizes base URLs, prevents /v1/v1 or /models/models, 
     extractUpstreamErrorMessage('<html><body>405 Not Allowed</body></html>', 405, 'Provider').includes('405')
   );
 });
+
+test('providerRouting enforces provider-only dropdown mapping, strict single-provider lock, and cross-provider Auto queue', () => {
+  // Parses provider:*, custom:*, legacy provider:model, and auto
+  assert.deepEqual(parseSelectionMode('auto'), { kind: 'auto' });
+  assert.deepEqual(parseSelectionMode('provider:gemini'), { kind: 'builtin', providerId: 'gemini' });
+  assert.deepEqual(parseSelectionMode('provider:openai'), { kind: 'builtin', providerId: 'openai' });
+  assert.deepEqual(parseSelectionMode('custom:ep-groq-1'), {
+    kind: 'custom',
+    endpointId: 'ep-groq-1',
+    explicitModel: undefined,
+  });
+  assert.deepEqual(parseSelectionMode('gemini:gemini-3.8-flash'), {
+    kind: 'builtin',
+    providerId: 'gemini',
+    explicitModel: 'gemini-3.8-flash',
+  });
+
+  // Dropdown normalizes saved legacy or current modes to provider-only choices
+  const validChoices = new Set(['auto', 'provider:gemini', 'provider:openai', 'custom:ep-groq-1']);
+  assert.equal(getProviderChoiceValue('provider:gemini', validChoices), 'provider:gemini');
+  assert.equal(getProviderChoiceValue('gemini:gemini-3.8-flash', validChoices), 'provider:gemini');
+  assert.equal(getProviderChoiceValue('custom:ep-groq-1:llama-3.3-70b-versatile', validChoices), 'custom:ep-groq-1');
+  assert.equal(getProviderChoiceValue('provider:anthropic', validChoices), 'auto');
+
+  const sharedInput = {
+    priorityOrder: ['gemini-server', 'gemini', 'openai', 'anthropic', 'groq', 'openrouter', 'deepseek'] as const,
+    decryptedKeys: {
+      gemini: 'AIza-test-gemini',
+      openai: 'sk-test-openai',
+      anthropic: 'sk-ant-test',
+    },
+    selectedModelsByProvider: {
+      gemini: 'gemini-3.1-flash-image', // non-chat model must be skipped automatically
+      openai: 'gpt-4o-mini',
+    },
+    allowServerOwnerGemini: false,
+    customEndpoints: [
+      {
+        id: 'ep-groq-1',
+        name: 'My Groq Gateway',
+        sourceUrl: 'https://api.groq.com/openai/v1',
+        resolvedBaseUrl: 'https://api.groq.com/openai/v1',
+        protocol: 'openai-compatible' as const,
+        defaultModel: 'llama-3.3-70b-versatile',
+        availableModels: ['llama-3.3-70b-versatile'],
+        tokenAllowance: 500_000,
+        tokensUsed: 0,
+        addedAt: 1,
+        encryptedKey: 'enc-key',
+        iv: 'iv-hex',
+        salt: 'salt-hex',
+      },
+    ],
+    decryptedCustomKeys: {
+      'ep-groq-1': 'gsk-test-custom',
+    },
+  };
+
+  // Strict mode: provider:gemini only queues Gemini and automatically replaces zero-quota/image model with valid chat model
+  const strictGemini = buildCandidateQueue({
+    ...sharedInput,
+    priorityOrder: [...sharedInput.priorityOrder],
+    selectedMode: 'provider:gemini',
+  });
+  assert.equal(strictGemini.length, 1);
+  assert.equal(strictGemini[0].providerId, 'gemini');
+  assert.equal(strictGemini[0].model, 'gemini-3.8-flash');
+
+  // Strict mode: provider:openai only queues OpenAI (no Gemini/Claude/custom)
+  const strictOpenAi = buildCandidateQueue({
+    ...sharedInput,
+    priorityOrder: [...sharedInput.priorityOrder],
+    selectedMode: 'provider:openai',
+  });
+  assert.equal(strictOpenAi.length, 1);
+  assert.equal(strictOpenAi[0].providerId, 'openai');
+
+  // Strict mode: custom endpoint locks strictly to that custom endpoint
+  const strictCustom = buildCandidateQueue({
+    ...sharedInput,
+    priorityOrder: [...sharedInput.priorityOrder],
+    selectedMode: 'custom:ep-groq-1',
+  });
+  assert.equal(strictCustom.length, 1);
+  assert.equal(strictCustom[0].providerId, 'ep-groq-1');
+
+  // Auto mode: queues ALL configured providers (built-in + custom) for seamless fallback
+  const autoQueue = buildCandidateQueue({
+    ...sharedInput,
+    priorityOrder: [...sharedInput.priorityOrder],
+    selectedMode: 'auto',
+  });
+  assert.deepEqual(
+    autoQueue.map((c) => c.providerId),
+    ['gemini', 'openai', 'anthropic', 'ep-groq-1']
+  );
+
+  // Quota & credit exhaustion messages for locked providers
+  assert.equal(isQuotaOrCreditExhaustedError(429, 'RESOURCE_EXHAUSTED'), true);
+  assert.equal(isQuotaOrCreditExhaustedError(402, 'Insufficient credits'), true);
+  assert.equal(
+    formatLockedProviderError('Gemini', 429, 'Quota exceeded'),
+    'Credits or quota exhausted for Gemini. Please switch provider or select Auto (Smart Fallback).'
+  );
+  assert.equal(
+    formatLockedProviderError('OpenAI', 401, 'Incorrect API key provided'),
+    'API key check failed for OpenAI (Incorrect API key provided). Please update your key, switch provider, or select Auto (Smart Fallback).'
+  );
+});
+
+test('keyringStore encrypts and decrypts user keyring envelopes bound to user UID AAD', () => {
+  const samplePayload = {
+    storedKeys: { gemini: { encrypted: { iv: 'a', data: 'b' } } },
+    customInstructions: [{ id: 'rule-1', text: 'Reply concisely' }],
+    updatedAt: 1700000000000,
+  };
+  const secret = 'test-server-secret-value';
+  const uid = 'google-user-uid-12345';
+
+  const envelope = encryptKeyringPayload(samplePayload, uid, secret);
+  assert.ok(envelope.ciphertext.length > 0);
+  assert.ok(envelope.iv.length > 0);
+  assert.ok(envelope.tag.length > 0);
+
+  const decrypted = decryptKeyringPayload<typeof samplePayload>(envelope, uid, secret);
+  assert.deepEqual(decrypted, samplePayload);
+
+  // Wrong UID AAD must reject decryption
+  assert.throws(() => {
+    decryptKeyringPayload(envelope, 'different-user-uid', secret);
+  });
+});
+

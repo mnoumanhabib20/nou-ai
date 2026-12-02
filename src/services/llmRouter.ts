@@ -32,6 +32,11 @@ import {
   shouldProbeChatCompletionFallback,
 } from '../utils/endpointResolver';
 import {
+  buildCandidateQueue,
+  formatLockedProviderError,
+  parseSelectionMode,
+} from '../utils/providerRouting';
+import {
   extractStreamPayloadError,
   parseSseJsonLine,
   sanitizeGeminiTurns,
@@ -71,39 +76,6 @@ export interface RouteStreamResult {
   modelUsed: string;
   failoverNotice?: FailoverNotice;
   groundingSources?: GroundingSource[];
-}
-
-interface CandidateEntry {
-  kind: 'builtin' | 'custom';
-  providerId: ProviderId | string;
-  providerLabel: string;
-  model: string;
-  originalModel: string;
-  familyKind: ModelFamilyKind;
-  availableModels: string[];
-  contextWindow: number;
-  supportsVision: boolean;
-  customEndpoint?: CustomEndpointConfig;
-  customApiKey?: string;
-}
-
-function getModelMetadata(provider: ProviderId, modelId: string): ModelOption {
-  const config = PROVIDERS[provider];
-  const found = config.availableModels.find((m) => m.id === modelId);
-  if (found) return found;
-  return {
-    id: modelId,
-    label: modelId,
-    provider,
-    contextWindow: 64000,
-    supportsVision:
-      provider === 'gemini' ||
-      provider === 'gemini-server' ||
-      provider === 'openai' ||
-      provider === 'anthropic',
-    inputCostPer1M: 0.5,
-    outputCostPer1M: 1.5,
-  };
 }
 
 function hasImageAttachments(messages: ChatMessage[]): boolean {
@@ -801,143 +773,8 @@ async function readSseTextStream(
   return fullText;
 }
 
-function inferCustomFamilyKind(ep: CustomEndpointConfig): ModelFamilyKind {
-  if (ep.protocol === 'gemini') return 'gemini';
-  if (ep.protocol === 'anthropic') return 'anthropic';
-  const combined = `${ep.sourceUrl} ${ep.resolvedBaseUrl} ${ep.name}`.toLowerCase();
-  if (combined.includes('openai.com')) return 'openai';
-  if (combined.includes('groq.com')) return 'groq';
-  if (combined.includes('openrouter.ai')) return 'openrouter';
-  if (combined.includes('deepseek.com')) return 'deepseek';
-  return 'openai-compatible';
-}
-
-function buildCandidateQueue(options: RouteStreamOptions): CandidateEntry[] {
-  const needsVision = hasImageAttachments(options.messages);
-  const queue: CandidateEntry[] = [];
-  const customList = options.customEndpoints ?? [];
-  const customKeys = options.decryptedCustomKeys ?? {};
-
-  const canUseBuiltIn = (p: ProviderId) => {
-    if (p === 'gemini-server') return options.allowServerOwnerGemini;
-    return Boolean(options.decryptedKeys[p]?.trim());
-  };
-
-  if (options.selectedMode !== 'auto' && options.selectedMode.includes(':')) {
-    if (options.selectedMode.startsWith('custom:')) {
-      const withoutPrefix = options.selectedMode.slice(7);
-      const sepIdx = withoutPrefix.indexOf(':');
-      const endpointId = sepIdx >= 0 ? withoutPrefix.slice(0, sepIdx) : withoutPrefix;
-      const model = sepIdx >= 0 ? withoutPrefix.slice(sepIdx + 1) : '';
-      const ep = customList.find((c) => c.id === endpointId);
-      const epKey = customKeys[endpointId]?.trim();
-      if (ep && epKey) {
-        const familyKind = inferCustomFamilyKind(ep);
-        const rawModel = model || ep.defaultModel;
-        const resolvedModel = upgradeDeprecatedModel(familyKind, rawModel);
-        queue.push({
-          kind: 'custom',
-          providerId: ep.id,
-          providerLabel: ep.name,
-          model: resolvedModel,
-          originalModel: rawModel,
-          familyKind,
-          availableModels: ep.availableModels.filter((m) => !isNonChatModel(m)),
-          contextWindow: ep.protocol === 'gemini' ? 1_000_000 : 128_000,
-          supportsVision:
-            ep.protocol !== 'openai-compatible' ||
-            /vision|gpt-4o|gemini|claude/i.test(resolvedModel),
-          customEndpoint: ep,
-          customApiKey: epKey,
-        });
-      }
-    } else {
-      const [rawProvider, ...rest] = options.selectedMode.split(':');
-      const provider = rawProvider as ProviderId;
-      const rawModel = rest.join(':');
-      if (PROVIDERS[provider] && canUseBuiltIn(provider)) {
-        const resolvedModel = upgradeDeprecatedModel(provider, rawModel);
-        const meta = getModelMetadata(provider, resolvedModel);
-        if (!needsVision || meta.supportsVision) {
-          queue.push({
-            kind: 'builtin',
-            providerId: provider,
-            providerLabel: PROVIDERS[provider].shortName,
-            model: resolvedModel,
-            originalModel: rawModel,
-            familyKind: provider,
-            availableModels: PROVIDERS[provider].availableModels.map((m) => m.id),
-            contextWindow: meta.contextWindow,
-            supportsVision: meta.supportsVision,
-          });
-        }
-      }
-    }
-  }
-
-  for (const provider of options.priorityOrder) {
-    if (!canUseBuiltIn(provider)) continue;
-    const config = PROVIDERS[provider];
-    const rawModel = options.selectedModelsByProvider[provider] || config.defaultModel;
-    let model = upgradeDeprecatedModel(provider, rawModel);
-    let meta = getModelMetadata(provider, model);
-
-    if (needsVision && !meta.supportsVision) {
-      const visionModel = config.availableModels.find((m) => m.supportsVision);
-      if (!visionModel) continue;
-      model = visionModel.id;
-      meta = visionModel;
-    }
-
-    if (!queue.some((q) => q.kind === 'builtin' && q.providerId === provider && q.model === model)) {
-      queue.push({
-        kind: 'builtin',
-        providerId: provider,
-        providerLabel: config.shortName,
-        model,
-        originalModel: rawModel,
-        familyKind: provider,
-        availableModels: config.availableModels.map((m) => m.id),
-        contextWindow: meta.contextWindow,
-        supportsVision: meta.supportsVision,
-      });
-    }
-  }
-
-  // Include connected custom link+key endpoints in fallback rotation
-  for (const ep of customList) {
-    const epKey = customKeys[ep.id]?.trim();
-    if (!epKey) continue;
-    const familyKind = inferCustomFamilyKind(ep);
-    const rawModel = ep.defaultModel;
-    const model = upgradeDeprecatedModel(familyKind, rawModel);
-    const supportsVision =
-      ep.protocol === 'gemini' ||
-      ep.protocol === 'anthropic' ||
-      /vision|gpt-4o|gemini|claude|grok/i.test(model);
-    if (needsVision && !supportsVision) continue;
-    if (!queue.some((q) => q.kind === 'custom' && q.providerId === ep.id)) {
-      queue.push({
-        kind: 'custom',
-        providerId: ep.id,
-        providerLabel: ep.name,
-        model,
-        originalModel: rawModel,
-        familyKind,
-        availableModels: ep.availableModels.filter((m) => !isNonChatModel(m)),
-        contextWindow: ep.protocol === 'gemini' ? 1_000_000 : 128_000,
-        supportsVision,
-        customEndpoint: ep,
-        customApiKey: epKey,
-      });
-    }
-  }
-
-  return queue;
-}
-
 async function executeCandidateModel(params: {
-  candidate: CandidateEntry;
+  candidate: ReturnType<typeof buildCandidateQueue>[number];
   modelName: string;
   effectiveSystem: string;
   messages: ChatMessage[];
@@ -1055,14 +892,33 @@ async function executeCandidateModel(params: {
 
 /**
  * Executes streaming LLM generation with transparent Context Window Guarding,
- * intra-provider latest-model adoption, and seamless cross-provider auto-failover.
+ * intra-provider latest-model adoption, strict single-provider lock when selected explicitly,
+ * and seamless cross-provider auto-failover in Auto mode.
  */
 export async function streamWithAutoFailover(
   options: RouteStreamOptions
 ): Promise<RouteStreamResult> {
-  const queue = buildCandidateQueue(options);
+  const needsVision = hasImageAttachments(options.messages);
+  const parsedSelection = parseSelectionMode(options.selectedMode);
+  const isStrictProviderLock = parsedSelection.kind !== 'auto';
+
+  const queue = buildCandidateQueue({
+    selectedMode: options.selectedMode,
+    priorityOrder: options.priorityOrder,
+    decryptedKeys: options.decryptedKeys,
+    selectedModelsByProvider: options.selectedModelsByProvider,
+    allowServerOwnerGemini: options.allowServerOwnerGemini,
+    customEndpoints: options.customEndpoints,
+    decryptedCustomKeys: options.decryptedCustomKeys,
+    needsVision,
+  });
 
   if (queue.length === 0) {
+    if (isStrictProviderLock) {
+      throw new Error(
+        'Selected provider is unavailable or cannot handle this request. Please switch provider or select Auto (Smart Fallback).'
+      );
+    }
     throw new Error(
       'No API key is configured for this session. Add an API key (or paste any provider link + API key) in API Keys & Connectors, or sign in with Google to load your saved account keys.'
     );
@@ -1092,7 +948,7 @@ export async function streamWithAutoFailover(
       triedModelsOnCandidate.add(activeModel);
 
       let failoverNotice: FailoverNotice | undefined;
-      if (initialAttempt) {
+      if (initialAttempt && !isStrictProviderLock) {
         failoverNotice = {
           fromProvider: initialAttempt.provider,
           fromModel: initialAttempt.model,
@@ -1178,9 +1034,16 @@ export async function streamWithAutoFailover(
           }
         }
 
+        // Strict provider lock: NEVER jump to another provider; surface a clear actionable error.
+        if (isStrictProviderLock) {
+          throw new ProviderHttpError(
+            formatLockedProviderError(candidate.providerLabel, status, message),
+            status
+          );
+        }
+
         const hasNextCandidate = i < queue.length - 1;
-        // Unrestricted cross-provider failover (e.g., Gemini -> Claude -> OpenAI -> Groq -> OpenRouter):
-        // whenever a provider fails or has 0 credits/quota before output starts, shift to the next connected provider.
+        // Auto (Smart Fallback): shift silently to the next configured provider on any failure before output starts.
         const canFailoverProvider = !streamedAnyToken && hasNextCandidate;
 
         if (canFailoverProvider) {
@@ -1829,7 +1692,6 @@ export async function generateWorkspaceImage(params: {
                   toProvider: 'gemini',
                   toModel: modelId,
                   reason: firstAttempt.reason,
-                  occurredAt: Date.now(),
                 }
               : undefined,
             groundingSources: [],
@@ -1910,7 +1772,6 @@ export async function generateWorkspaceImage(params: {
                   toProvider: ep.id,
                   toModel: imgModel,
                   reason: firstAttempt.reason,
-                  occurredAt: Date.now(),
                 }
               : undefined,
             groundingSources: [],

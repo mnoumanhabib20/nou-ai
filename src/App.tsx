@@ -35,6 +35,7 @@ export default function App() {
   const setDriveModalOpen = useWorkspaceStore((s) => s.setDriveModalOpen);
   const setSettingsModalOpen = useWorkspaceStore((s) => s.setSettingsModalOpen);
   const hydrateVaultWithoutPin = useWorkspaceStore((s) => s.hydrateVaultWithoutPin);
+  const hydrateAccountFromCloud = useWorkspaceStore((s) => s.hydrateAccountFromCloud);
   const hydrateAccountFromDrive = useWorkspaceStore((s) => s.hydrateAccountFromDrive);
   const syncSystemTheme = useWorkspaceStore((s) => s.syncSystemTheme);
 
@@ -73,6 +74,7 @@ export default function App() {
     const unsubscribe = initGoogleAuth(
       (profile, token) => {
         setAuthenticatedUser(profile);
+        void hydrateAccountFromCloud(profile);
         void checkServerSessionStatus().then((status) => {
           setServerOwnerAuthorized(status.serverKeyAvailable);
         });
@@ -85,6 +87,7 @@ export default function App() {
       (existingUser) => {
         if (existingUser) {
           setAuthenticatedUser(existingUser);
+          void hydrateAccountFromCloud(existingUser);
           setNeedsDriveReauth(true, existingUser);
           void checkServerSessionStatus().then((status) => {
             setServerOwnerAuthorized(status.serverKeyAvailable);
@@ -111,7 +114,10 @@ export default function App() {
     try {
       const { profile, accessToken } = await signInBasicGoogle();
       setAuthenticatedUser(profile);
-      const status = await checkServerSessionStatus();
+      const [status] = await Promise.all([
+        checkServerSessionStatus(),
+        hydrateAccountFromCloud(profile),
+      ]);
       setServerOwnerAuthorized(status.serverKeyAvailable);
       if (accessToken) {
         const folders = await setupDriveAndAccountKeyring(accessToken, profile);

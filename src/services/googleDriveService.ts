@@ -807,3 +807,67 @@ export async function loadAccountKeyringFromDrive<T>(params: {
   return parsed.data ?? null;
 }
 
+export async function loadAccountKeyringFromCloud<T>(): Promise<{
+  keyring: T | null;
+  updatedAt: number | null;
+  supported: boolean;
+}> {
+  const idToken = await getFirebaseIdToken();
+  if (!idToken) {
+    return { keyring: null, updatedAt: null, supported: false };
+  }
+  try {
+    const res = await fetch('/api/account/keyring', {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    const ct = res.headers.get('content-type') || '';
+    if (res.status === 404 || !ct.includes('application/json')) {
+      return { keyring: null, updatedAt: null, supported: false };
+    }
+    if (!res.ok) {
+      return { keyring: null, updatedAt: null, supported: true };
+    }
+    const data = (await res.json()) as { keyring?: T | null; updatedAt?: number | null };
+    return {
+      keyring: data.keyring ?? null,
+      updatedAt: data.updatedAt ?? null,
+      supported: true,
+    };
+  } catch {
+    return { keyring: null, updatedAt: null, supported: false };
+  }
+}
+
+export async function saveAccountKeyringToCloud(payload: unknown): Promise<{
+  ok: boolean;
+  supported: boolean;
+  updatedAt?: number;
+}> {
+  const idToken = await getFirebaseIdToken();
+  if (!idToken) {
+    return { ok: false, supported: false };
+  }
+  try {
+    const res = await fetch('/api/account/keyring', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ keyring: payload }),
+    });
+    const ct = res.headers.get('content-type') || '';
+    if (res.status === 404 || res.status === 405 || !ct.includes('application/json')) {
+      return { ok: false, supported: false };
+    }
+    if (!res.ok) {
+      return { ok: false, supported: true };
+    }
+    const data = (await res.json()) as { ok?: boolean; updatedAt?: number };
+    return { ok: Boolean(data.ok), supported: true, updatedAt: data.updatedAt };
+  } catch {
+    return { ok: false, supported: false };
+  }
+}
+
+

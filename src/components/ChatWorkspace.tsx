@@ -94,11 +94,9 @@ import {
 } from '../utils/quizParser';
 import { buildGlobalTrainingPromptBlock } from '../utils/crossChatMemory';
 import {
-  isNonChatModel,
-  MAX_MODELS_PER_CONNECTOR,
-  rankAndFilterModels,
-  type ModelFamilyKind,
-} from '../utils/modelResolver';
+  getProviderChoiceValue,
+  parseSelectionMode,
+} from '../utils/providerRouting';
 import { detectAutoToolMode, shouldEnableWebSearch } from '../utils/toolRouter';
 import { formatToolConnectionError } from '../utils/toolErrorHelpers';
 import { ArtifactPanel } from './ArtifactPanel';
@@ -239,11 +237,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   >({});
   const [expandedFailoverIds, setExpandedFailoverIds] = useState<Record<string, boolean>>({});
   const [expandedMemoryIds, setExpandedMemoryIds] = useState<Record<string, boolean>>({});
+  const [mobileViewportHeight, setMobileViewportHeight] = useState<number | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -253,17 +253,43 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   }, [activeChat.messages.length, isStreaming]);
 
   useEffect(() => {
-    const handleResize = () => {
+    const updateViewport = () => {
       const desktop = window.innerWidth >= 1024;
       setIsDesktopViewport(desktop);
       if (!desktop) {
         setSidebarOpen(false);
+        const vv = window.visualViewport;
+        if (vv && vv.height > 200 && vv.height < window.innerHeight - 50) {
+          setMobileViewportHeight(Math.round(vv.height));
+        } else {
+          setMobileViewportHeight(null);
+        }
+        if (window.scrollX !== 0 || window.scrollY !== 0) {
+          window.scrollTo(0, 0);
+        }
+      } else {
+        setMobileViewportHeight(null);
       }
     };
-    handleResize();
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
+    updateViewport();
+    window.addEventListener('resize', updateViewport);
+    window.visualViewport?.addEventListener('resize', updateViewport);
+    window.visualViewport?.addEventListener('scroll', updateViewport);
+    return () => {
+      window.removeEventListener('resize', updateViewport);
+      window.visualViewport?.removeEventListener('resize', updateViewport);
+      window.visualViewport?.removeEventListener('scroll', updateViewport);
+    };
   }, [setSidebarOpen]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const maxH = isDesktopViewport ? 160 : 108;
+    const nextH = Math.max(40, Math.min(el.scrollHeight, maxH));
+    el.style.height = `${nextH}px`;
+  }, [activeChat.draft, isDesktopViewport]);
 
   useEffect(() => {
     if (activeArtifactId) {
@@ -341,10 +367,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       };
     }
 
-    if (activeChat.selectedMode.startsWith('custom:')) {
-      const withoutPrefix = activeChat.selectedMode.slice(7);
-      const epId = withoutPrefix.split(':')[0];
-      const ep = customEndpoints[epId];
+    const parsedSelection = parseSelectionMode(activeChat.selectedMode);
+
+    if (parsedSelection.kind === 'custom') {
+      const ep = customEndpoints[parsedSelection.endpointId];
       if (ep) {
         return {
           providerLabel: ep.name,
@@ -354,8 +380,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     }
 
     let targetProvider: ProviderId | null = null;
-    if (activeChat.selectedMode !== 'auto' && activeChat.selectedMode.includes(':')) {
-      const pid = activeChat.selectedMode.split(':')[0] as ProviderId;
+    if (parsedSelection.kind === 'builtin') {
+      const pid = parsedSelection.providerId;
       if (pid === 'gemini-server' ? serverOwnerAuthorized : Boolean(storedKeys[pid])) {
         targetProvider = pid;
       }
@@ -417,39 +443,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       { value: 'auto', label: 'Auto (Smart Fallback)' },
     ];
 
-    for (const ep of customList) {
-      const customKind: ModelFamilyKind =
-        ep.protocol === 'gemini'
-          ? 'gemini'
-          : ep.protocol === 'anthropic'
-          ? 'anthropic'
-          : ep.resolvedBaseUrl.includes('openai.com')
-          ? 'openai'
-          : ep.resolvedBaseUrl.includes('groq.com')
-          ? 'groq'
-          : ep.resolvedBaseUrl.includes('openrouter.ai')
-          ? 'openrouter'
-          : ep.resolvedBaseUrl.includes('deepseek.com')
-          ? 'deepseek'
-          : 'openai-compatible';
-      const rawCustomModels =
-        ep.availableModels.length > 0 ? ep.availableModels : [ep.defaultModel];
-      const rankedCustom = rankAndFilterModels(
-        customKind,
-        rawCustomModels,
-        MAX_MODELS_PER_CONNECTOR
-      );
-      const models =
-        rankedCustom.length > 0
-          ? rankedCustom
-          : rawCustomModels.filter((m) => !isNonChatModel(m)).slice(0, MAX_MODELS_PER_CONNECTOR);
-      for (const m of models) {
-        items.push({
-          value: `custom:${ep.id}:${m}`,
-          label: `${ep.name} · ${m}`,
-        });
-      }
-    }
+    const hasByokGemini = Boolean(storedKeys.gemini);
 
     for (const providerId of priorityOrder) {
       const cfg = PROVIDERS[providerId];
@@ -458,22 +452,37 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           ? serverOwnerAuthorized
           : Boolean(storedKeys[providerId]);
       if (!hasAccess) continue;
-      const savedFetched = storedKeys[providerId]?.fetchedModels;
-      const rawIds =
-        savedFetched && savedFetched.length > 0
-          ? savedFetched
-          : cfg.availableModels.map((m) => m.id);
-      const topIds = rankAndFilterModels(providerId, rawIds, MAX_MODELS_PER_CONNECTOR);
-      for (const id of topIds) {
-        const meta = cfg.availableModels.find((m) => m.id === id);
-        items.push({
-          value: `${providerId}:${id}`,
-          label: `${cfg.shortName} · ${meta?.label ?? id}`,
-        });
-      }
+      const label =
+        providerId === 'gemini-server'
+          ? hasByokGemini
+            ? 'Gemini (Workspace)'
+            : 'Gemini'
+          : cfg.shortName;
+      items.push({
+        value: `provider:${providerId}`,
+        label,
+      });
     }
+
+    for (const ep of customList) {
+      items.push({
+        value: `custom:${ep.id}`,
+        label: ep.name,
+      });
+    }
+
     return items;
   }, [priorityOrder, storedKeys, customList, serverOwnerAuthorized]);
+
+  const validModeValues = useMemo(
+    () => new Set(availableModelChoices.map((c) => c.value)),
+    [availableModelChoices]
+  );
+
+  const resolvedSelectValue = getProviderChoiceValue(
+    activeChat.selectedMode,
+    validModeValues
+  );
 
   const handleFilesSelected = async (files: FileList | File[]) => {
     const list = Array.from(files);
@@ -734,8 +743,36 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       });
       setIsStreaming(true);
       try {
+        const selection = parseSelectionMode(activeChat.selectedMode);
+        const isLockedMode = selection.kind !== 'auto';
+
+        const allowGeminiImage =
+          selection.kind === 'auto' ||
+          (selection.kind === 'builtin' &&
+            (selection.providerId === 'gemini' || selection.providerId === 'gemini-server')) ||
+          (selection.kind === 'custom' &&
+            customEndpoints[selection.endpointId]?.protocol === 'gemini');
+
+        const allowServerGeminiImage =
+          allowGeminiImage &&
+          serverOwnerAuthorized &&
+          (selection.kind === 'auto' ||
+            (selection.kind === 'builtin' && selection.providerId === 'gemini-server'));
+
+        const byokGeminiKeyForImage = !allowGeminiImage
+          ? undefined
+          : selection.kind === 'custom'
+          ? decryptedCustomKeys[selection.endpointId]
+          : selection.kind === 'builtin' && selection.providerId === 'gemini'
+          ? decryptedKeys.gemini
+          : selection.kind === 'auto'
+          ? resolveByokGeminiKey()
+          : undefined;
+
         const openaiImageEndpoints = [
-          ...(decryptedKeys.openai
+          ...(decryptedKeys.openai &&
+          (selection.kind === 'auto' ||
+            (selection.kind === 'builtin' && selection.providerId === 'openai'))
             ? [
                 {
                   id: 'openai',
@@ -750,7 +787,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               (ep) =>
                 ep.protocol === 'openai-compatible' &&
                 ep.resolvedBaseUrl.includes('openai.com') &&
-                Boolean(decryptedCustomKeys[ep.id])
+                Boolean(decryptedCustomKeys[ep.id]) &&
+                (selection.kind === 'auto' ||
+                  (selection.kind === 'custom' && ep.id === selection.endpointId))
             )
             .map((ep) => ({
               id: ep.id,
@@ -761,10 +800,18 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         ];
 
         try {
+          if (
+            !allowServerGeminiImage &&
+            !byokGeminiKeyForImage &&
+            openaiImageEndpoints.length === 0
+          ) {
+            throw new Error('Selected provider uses vector SVG rendering.');
+          }
+
           const res = await generateWorkspaceImage({
             prompt: lastUserText,
-            byokGeminiKey: resolveByokGeminiKey(),
-            allowServerOwnerGemini: serverOwnerAuthorized,
+            byokGeminiKey: byokGeminiKeyForImage,
+            allowServerOwnerGemini: allowServerGeminiImage,
             openaiEndpoints: openaiImageEndpoints,
             signal: controller.signal,
           });
@@ -784,7 +831,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             groundingSources: res.groundingSources,
             providerUsed: res.providerUsed,
             modelUsed: res.modelUsed,
-            failoverNotice: res.failoverNotice ?? prev.failoverNotice,
+            failoverNotice: !isLockedMode ? res.failoverNotice ?? prev.failoverNotice : undefined,
             latencyMs,
           }));
         } catch (imgErr: unknown) {
@@ -792,8 +839,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             throw imgErr;
           }
 
-          // Raster image models unavailable or 0-quota: seamlessly fall back to any connected text provider
-          // (Gemini -> Claude -> OpenAI -> Groq -> OpenRouter -> DeepSeek) to render a crisp vector SVG illustration.
+          // Raster image models unavailable or 0-quota: fall back within the locked provider
+          // (or across all connected providers in Auto mode) to render a crisp vector SVG illustration.
           const svgFallback = await streamWithAutoFailover({
             messages: [
               {
@@ -849,14 +896,17 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             ],
             providerUsed: svgFallback.providerUsed,
             modelUsed: svgFallback.modelUsed,
-            failoverNotice: {
-              fromProvider: serverOwnerAuthorized ? 'gemini-server' : 'gemini',
-              fromModel: 'gemini-image',
-              toProvider: svgFallback.providerUsed,
-              toModel: svgFallback.modelUsed,
-              reason: `${imgErrMsg} — rendered vector SVG illustration`,
-              occurredAt: Date.now(),
-            },
+            failoverNotice:
+              !isLockedMode &&
+              (allowServerGeminiImage || Boolean(byokGeminiKeyForImage) || openaiImageEndpoints.length > 0)
+                ? {
+                    fromProvider: serverOwnerAuthorized ? 'gemini-server' : 'gemini',
+                    fromModel: 'gemini-image',
+                    toProvider: svgFallback.providerUsed,
+                    toModel: svgFallback.modelUsed,
+                    reason: `${imgErrMsg} — rendered vector SVG illustration`,
+                  }
+                : undefined,
             latencyMs,
           }));
         }
@@ -1289,7 +1339,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
   return (
     <div
-      className="flex h-[100dvh] w-full overflow-hidden bg-zinc-50 dark:bg-[#111113] text-zinc-900 dark:text-zinc-100"
+      style={
+        !isDesktopViewport && mobileViewportHeight
+          ? { height: `${mobileViewportHeight}px` }
+          : undefined
+      }
+      className="flex h-[100dvh] w-full max-w-full overflow-hidden bg-zinc-50 dark:bg-[#111113] text-zinc-900 dark:text-zinc-100"
       onDragOver={(e) => {
         e.preventDefault();
         setIsDragging(true);
@@ -1718,9 +1773,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                                   className="inline-flex items-center gap-1.5 rounded-md py-0.5 text-[11px] text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 transition-colors"
                                 >
                                   <RefreshCw className="h-3 w-3 shrink-0 opacity-75" />
-                                  <span>
-                                    Switched to {toProviderName} ({msg.failoverNotice.toModel})
-                                  </span>
+                                  <span>Switched to {toProviderName}</span>
                                   <ChevronRight
                                     className={`h-3 w-3 shrink-0 opacity-70 transition-transform duration-150 ${
                                       isFailoverExpanded ? 'rotate-90' : ''
@@ -2430,8 +2483,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   Message Nou AI
                 </label>
                 <textarea
+                  ref={textareaRef}
                   id="chat-composer-input"
-                  rows={2}
+                  rows={1}
                   value={activeChat.draft}
                   onChange={(e) => updateChatDraft(activeChat.id, e.target.value)}
                   onKeyDown={(e) => {
@@ -2455,11 +2509,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       ? 'Topic for MCQs or short questions (default 10, or specify e.g. 5 or 20)...'
                       : 'Ask Nou AI anything, attach files (+), or pick a tool...'
                   }
-                  className="max-h-40 min-h-[44px] w-full resize-none bg-transparent py-1 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
+                  className="max-h-28 sm:max-h-40 min-h-[40px] w-full resize-none bg-transparent py-1 text-base sm:text-sm leading-snug text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
                 />
 
-                {/* Bottom Input Bar Toolbar: '+' Attach Menu | Tools Selector | Params | Model Selector | Send */}
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-100 dark:border-zinc-800/80">
+                {/* Bottom Input Bar Toolbar: '+' Attach Menu | Tools Selector | Params | Provider Selector | Send */}
+                <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 pt-1.5 sm:pt-2 border-t border-zinc-100 dark:border-zinc-800/80">
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
@@ -2561,17 +2615,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       </select>
                     </div>
 
-                    {/* Model Selector directly on the Input Bar */}
+                    {/* Provider Selector directly on the Input Bar */}
                     <label htmlFor="model-mode-select" className="sr-only">
-                      Model or Auto-Fallback Selector
+                      Provider or Auto-Fallback Selector
                     </label>
                     <select
                       id="model-mode-select"
-                      value={
-                        availableModelChoices.some((c) => c.value === activeChat.selectedMode)
-                          ? activeChat.selectedMode
-                          : 'auto'
-                      }
+                      value={resolvedSelectValue}
                       onChange={(e) => updateChatMode(activeChat.id, e.target.value)}
                       className="h-8 min-w-0 flex-1 sm:flex-initial sm:max-w-[210px] rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2 sm:px-2.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-2 focus:ring-blue-600"
                     >

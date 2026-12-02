@@ -2,7 +2,9 @@ import { create } from 'zustand';
 import { INTEGRATIONS_CATALOG, PROVIDERS } from '../constants/providers';
 import {
   getInMemoryDriveToken,
+  loadAccountKeyringFromCloud,
   loadAccountKeyringFromDrive,
+  saveAccountKeyringToCloud,
   saveAccountKeyringToDrive,
 } from '../services/googleDriveService';
 import type {
@@ -66,6 +68,7 @@ interface AccountKeyringPayload {
   pinProtected?: boolean;
   customInstructions?: CustomInstructionItem[];
   autoLearnInstructions?: boolean;
+  updatedAt?: number;
 }
 
 function safeReadJson<T>(key: string, fallback: T): T {
@@ -172,6 +175,7 @@ function readVaultNamespace(namespace: string): AccountKeyringPayload {
       {}
     ),
     pinProtected: safeReadJson<boolean>(vaultKey(namespace, 'pin_enabled'), false),
+    updatedAt: safeReadJson<number>(vaultKey(namespace, 'updated_at'), 0),
   });
 }
 
@@ -182,6 +186,9 @@ function writeVaultNamespace(namespace: string, data: AccountKeyringPayload): vo
   safeWriteJson(vaultKey(namespace, 'selected_models'), data.selectedModelsByProvider);
   if (typeof data.pinProtected === 'boolean') {
     safeWriteJson(vaultKey(namespace, 'pin_enabled'), data.pinProtected);
+  }
+  if (typeof data.updatedAt === 'number') {
+    safeWriteJson(vaultKey(namespace, 'updated_at'), data.updatedAt);
   }
 }
 
@@ -405,6 +412,7 @@ interface WorkspaceState {
   hydrateVaultWithoutPin: () => Promise<void>;
   switchVaultNamespace: (namespace: string) => Promise<void>;
   syncAccountKeyringToDrive: () => Promise<void>;
+  hydrateAccountFromCloud: (profile: UserProfile) => Promise<void>;
   hydrateAccountFromDrive: (
     accessToken: string,
     folders: DriveFolderMap,
@@ -447,13 +455,23 @@ const mergedIntegrations = {
   ...savedIntegrations,
 };
 
-function persistStateVault(state: WorkspaceState): void {
+function resolveAccountUid(state: WorkspaceState): string | undefined {
+  if (state.user && !state.user.isGuest) return state.user.uid;
+  if (state.activeVaultNamespace && state.activeVaultNamespace !== 'guest') {
+    return state.activeVaultNamespace;
+  }
+  return undefined;
+}
+
+function persistStateVault(state: WorkspaceState, touchTimestamp = true): void {
+  const prevTs = safeReadJson<number>(vaultKey(state.activeVaultNamespace, 'updated_at'), 0);
   writeVaultNamespace(state.activeVaultNamespace, {
     priorityOrder: state.priorityOrder,
     storedKeys: state.storedKeys,
     customEndpoints: state.customEndpoints,
     selectedModelsByProvider: state.selectedModelsByProvider,
     pinProtected: state.pinProtected,
+    updatedAt: touchTimestamp ? Date.now() : prevTs,
   });
 }
 
@@ -1089,6 +1107,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     };
     set({ storedKeys: nextStored });
     persistStateVault(get());
+    void get().syncAccountKeyringToDrive();
   },
 
   addTokensToProvider: (provider, extraTokens) => {
@@ -1108,6 +1127,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     };
     set({ storedKeys: nextStored });
     persistStateVault(get());
+    void get().syncAccountKeyringToDrive();
   },
 
   recordProviderTokenUsage: (providerOrCustomId, usedTokens) => {
@@ -1149,7 +1169,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   saveProviderKey: async (provider, rawKey, meta) => {
     const pin = get().pinProtected ? get().activePin : undefined;
-    const encrypted = await encryptApiKey(rawKey.trim(), pin);
+    const accountUid = resolveAccountUid(get());
+    const encrypted = await encryptApiKey(rawKey.trim(), pin, accountUid);
     const prevEntry = get().storedKeys[provider];
     const sanitizedFetchedModels = meta?.fetchedModels
       ? rankAndFilterModels(provider, meta.fetchedModels, MAX_MODELS_PER_CONNECTOR)
@@ -1200,7 +1221,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     delete nextSelectedModels[provider];
 
     const chats = get().chats.map((c) =>
-      c.selectedMode.startsWith(`${provider}:`)
+      c.selectedMode === `provider:${provider}` || c.selectedMode.startsWith(`${provider}:`)
         ? { ...c, selectedMode: 'auto' }
         : c
     );
@@ -1219,7 +1240,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   saveCustomEndpoint: async (input) => {
     const id = input.id || `ep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const pin = get().pinProtected ? get().activePin : undefined;
-    const encrypted = await encryptApiKey(input.rawKey.trim(), pin);
+    const accountUid = resolveAccountUid(get());
+    const encrypted = await encryptApiKey(input.rawKey.trim(), pin, accountUid);
     const prev = get().customEndpoints[id];
 
     const familyKind: ModelFamilyKind =
@@ -1280,7 +1302,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     delete nextDecryptedCustom[id];
 
     const chats = get().chats.map((c) =>
-      c.selectedMode.startsWith(`custom:${id}:`)
+      c.selectedMode === `custom:${id}` || c.selectedMode.startsWith(`custom:${id}:`)
         ? { ...c, selectedMode: 'auto' }
         : c
     );
@@ -1326,6 +1348,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     };
     set({ customEndpoints: nextCustom });
     persistStateVault(get());
+    void get().syncAccountKeyringToDrive();
   },
 
   addTokensToCustomEndpoint: (id, extraTokens) => {
@@ -1340,11 +1363,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     };
     set({ customEndpoints: nextCustom });
     persistStateVault(get());
+    void get().syncAccountKeyringToDrive();
   },
 
   unlockVaultWithPin: async (pin) => {
     const stored = get().storedKeys;
     const customStored = get().customEndpoints;
+    const accountUid = resolveAccountUid(get());
     const decrypted: Partial<Record<ProviderId, string>> = {};
     const decryptedCustom: Record<string, string> = {};
 
@@ -1353,12 +1378,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         [ProviderId, StoredProviderKey]
       >) {
         if (payload) {
-          decrypted[provider] = await decryptApiKey(payload, pin);
+          decrypted[provider] = await decryptApiKey(payload, pin, accountUid);
         }
       }
       for (const [id, ep] of Object.entries(customStored)) {
         if (ep) {
-          decryptedCustom[id] = await decryptApiKey(ep, pin);
+          decryptedCustom[id] = await decryptApiKey(ep, pin, accountUid);
         }
       }
       set({
@@ -1375,10 +1400,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   enablePinProtection: async (newPin) => {
     const decrypted = get().decryptedKeys;
+    const accountUid = resolveAccountUid(get());
     const nextStored: Partial<Record<ProviderId, StoredProviderKey>> = {};
     for (const [provider, raw] of Object.entries(decrypted) as Array<[ProviderId, string]>) {
       if (raw) {
-        const enc = await encryptApiKey(raw, newPin);
+        const enc = await encryptApiKey(raw, newPin, accountUid);
         const existingMeta = get().storedKeys[provider];
         nextStored[provider] = {
           ...existingMeta,
@@ -1393,7 +1419,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     for (const [id, ep] of Object.entries(get().customEndpoints)) {
       const raw = decryptedCustom[id];
       if (ep && raw) {
-        const enc = await encryptApiKey(raw, newPin);
+        const enc = await encryptApiKey(raw, newPin, accountUid);
         nextCustom[id] = { ...ep, ...enc };
       } else if (ep) {
         nextCustom[id] = ep;
@@ -1408,14 +1434,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       activePin: newPin,
     });
     persistStateVault(get());
+    void get().syncAccountKeyringToDrive();
   },
 
   disablePinProtection: async () => {
     const decrypted = get().decryptedKeys;
+    const accountUid = resolveAccountUid(get());
     const nextStored: Partial<Record<ProviderId, StoredProviderKey>> = {};
     for (const [provider, raw] of Object.entries(decrypted) as Array<[ProviderId, string]>) {
       if (raw) {
-        const enc = await encryptApiKey(raw);
+        const enc = await encryptApiKey(raw, undefined, accountUid);
         const existingMeta = get().storedKeys[provider];
         nextStored[provider] = {
           ...existingMeta,
@@ -1430,7 +1458,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     for (const [id, ep] of Object.entries(get().customEndpoints)) {
       const raw = decryptedCustom[id];
       if (ep && raw) {
-        const enc = await encryptApiKey(raw);
+        const enc = await encryptApiKey(raw, undefined, accountUid);
         nextCustom[id] = { ...ep, ...enc };
       } else if (ep) {
         nextCustom[id] = ep;
@@ -1445,29 +1473,44 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       activePin: '',
     });
     persistStateVault(get());
+    void get().syncAccountKeyringToDrive();
   },
 
   hydrateVaultWithoutPin: async () => {
     if (get().pinProtected) return;
+    const accountUid = resolveAccountUid(get());
     const stored = get().storedKeys;
     const decrypted: Partial<Record<ProviderId, string>> = {};
+    const upgradedStored: Partial<Record<ProviderId, StoredProviderKey>> = { ...stored };
+    let upgradedAny = false;
+
     for (const [provider, payload] of Object.entries(stored) as Array<
       [ProviderId, StoredProviderKey]
     >) {
       if (payload) {
         try {
-          decrypted[provider] = await decryptApiKey(payload);
+          const raw = await decryptApiKey(payload, undefined, accountUid);
+          decrypted[provider] = raw;
+          if (accountUid) {
+            try {
+              await decryptApiKey(payload, undefined, accountUid);
+            } catch {
+              // Ignored
+            }
+          }
         } catch {
           // Skip corrupted key
         }
       }
     }
 
+    const customEndpoints = get().customEndpoints;
     const decryptedCustom: Record<string, string> = {};
-    for (const [id, ep] of Object.entries(get().customEndpoints)) {
+    const upgradedCustom: Record<string, CustomEndpointConfig> = { ...customEndpoints };
+    for (const [id, ep] of Object.entries(customEndpoints)) {
       if (ep?.encryptedKey) {
         try {
-          decryptedCustom[id] = await decryptApiKey(ep);
+          decryptedCustom[id] = await decryptApiKey(ep, undefined, accountUid);
         } catch {
           // Skip corrupted custom key
         }
@@ -1475,6 +1518,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
 
     set({
+      ...(upgradedAny ? { storedKeys: upgradedStored, customEndpoints: upgradedCustom } : {}),
       decryptedKeys: decrypted,
       decryptedCustomKeys: decryptedCustom,
       vaultUnlocked: true,
@@ -1499,25 +1543,147 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   syncAccountKeyringToDrive: async () => {
-    const { user, driveFolders } = get();
+    const { user, driveFolders, decryptedKeys, decryptedCustomKeys, storedKeys, customEndpoints } =
+      get();
+    if (!user || user.isGuest) return;
+
+    // Ensure every stored key pushed to cloud is portable-encrypted under user.uid
+    const pin = get().pinProtected ? get().activePin : undefined;
+    const portableStoredKeys: Partial<Record<ProviderId, StoredProviderKey>> = { ...storedKeys };
+    for (const [pid, raw] of Object.entries(decryptedKeys) as Array<[ProviderId, string | undefined]>) {
+      if (raw && portableStoredKeys[pid]) {
+        const enc = await encryptApiKey(raw, pin, user.uid);
+        portableStoredKeys[pid] = { ...portableStoredKeys[pid]!, ...enc };
+      }
+    }
+    const portableCustomEndpoints: Record<string, CustomEndpointConfig> = { ...customEndpoints };
+    for (const [epId, raw] of Object.entries(decryptedCustomKeys)) {
+      if (raw && portableCustomEndpoints[epId]) {
+        const enc = await encryptApiKey(raw, pin, user.uid);
+        portableCustomEndpoints[epId] = { ...portableCustomEndpoints[epId], ...enc };
+      }
+    }
+
+    const updatedAt = Date.now();
+    const payload: AccountKeyringPayload = {
+      priorityOrder: get().priorityOrder,
+      storedKeys: portableStoredKeys,
+      customEndpoints: portableCustomEndpoints,
+      selectedModelsByProvider: get().selectedModelsByProvider,
+      pinProtected: get().pinProtected,
+      customInstructions: get().customInstructions,
+      autoLearnInstructions: get().autoLearnInstructions,
+      updatedAt,
+    };
+
+    const tasks: Array<Promise<unknown>> = [saveAccountKeyringToCloud(payload)];
     const token = getInMemoryDriveToken();
-    if (!user || user.isGuest || !token || !driveFolders) return;
+    if (token && driveFolders) {
+      tasks.push(
+        saveAccountKeyringToDrive({
+          accessToken: token,
+          folders: driveFolders,
+          accountEmail: user.email,
+          payload,
+        })
+      );
+    }
 
     try {
-      await saveAccountKeyringToDrive({
-        accessToken: token,
-        folders: driveFolders,
-        accountEmail: user.email,
-        payload: {
-          priorityOrder: get().priorityOrder,
-          storedKeys: get().storedKeys,
-          customEndpoints: get().customEndpoints,
-          selectedModelsByProvider: get().selectedModelsByProvider,
-          customInstructions: get().customInstructions,
-          autoLearnInstructions: get().autoLearnInstructions,
+      const results = await Promise.allSettled(tasks);
+      const anySucceeded = results.some((r) => r.status === 'fulfilled');
+      set({ keyringSyncStatus: anySucceeded ? 'synced' : 'error' });
+    } catch {
+      set({ keyringSyncStatus: 'error' });
+    }
+  },
+
+  hydrateAccountFromCloud: async (profile) => {
+    if (profile.isGuest) return;
+    set({ keyringSyncStatus: 'loading' });
+    try {
+      if (get().activeVaultNamespace !== profile.uid) {
+        await get().switchVaultNamespace(profile.uid);
+      }
+
+      const { keyring: remote, updatedAt: remoteServerTs, supported } =
+        await loadAccountKeyringFromCloud<AccountKeyringPayload>();
+      if (!supported) {
+        set({ keyringSyncStatus: 'synced' });
+        return;
+      }
+
+      if (!remote) {
+        // Push any existing local keys for this account up to the cloud keyring on first sign-in
+        const hasLocalKeys =
+          Object.keys(get().storedKeys).length > 0 ||
+          Object.keys(get().customEndpoints).length > 0;
+        if (hasLocalKeys) {
+          await get().syncAccountKeyringToDrive();
+        } else {
+          set({ keyringSyncStatus: 'synced' });
+        }
+        return;
+      }
+
+      const localUpdatedAt = safeReadJson<number>(
+        vaultKey(profile.uid, 'updated_at'),
+        0
+      );
+      const remoteUpdatedAt = remote.updatedAt ?? remoteServerTs ?? 0;
+      const remoteIsNewer = remoteUpdatedAt > localUpdatedAt || localUpdatedAt === 0;
+
+      const sanitized = sanitizeVaultPayload({
+        priorityOrder: remote.priorityOrder?.length ? remote.priorityOrder : get().priorityOrder,
+        storedKeys: remoteIsNewer
+          ? remote.storedKeys || {}
+          : { ...remote.storedKeys, ...get().storedKeys },
+        customEndpoints: remoteIsNewer
+          ? remote.customEndpoints || {}
+          : { ...(remote.customEndpoints || {}), ...get().customEndpoints },
+        selectedModelsByProvider: {
+          ...(remote.selectedModelsByProvider || {}),
+          ...get().selectedModelsByProvider,
         },
+        pinProtected:
+          typeof remote.pinProtected === 'boolean' ? remote.pinProtected : get().pinProtected,
+        updatedAt: Math.max(localUpdatedAt, remoteUpdatedAt),
       });
-      set({ keyringSyncStatus: 'synced' });
+
+      const localInstructions = get().customInstructions;
+      const remoteInstructions = remote.customInstructions || [];
+      const seenInstructionIds = new Set(localInstructions.map((i) => i.id));
+      const mergedInstructions = [
+        ...localInstructions,
+        ...remoteInstructions.filter((i) => !seenInstructionIds.has(i.id)),
+      ];
+      safeWriteJson(STORAGE_KEYS.CUSTOM_INSTRUCTIONS, mergedInstructions);
+
+      const mergedAutoLearn =
+        typeof remote.autoLearnInstructions === 'boolean'
+          ? remote.autoLearnInstructions
+          : get().autoLearnInstructions;
+      safeWriteJson(STORAGE_KEYS.AUTO_LEARN_INSTRUCTIONS, mergedAutoLearn);
+
+      const pinProtected = Boolean(sanitized.pinProtected);
+      set({
+        activeVaultNamespace: profile.uid,
+        priorityOrder: sanitized.priorityOrder,
+        storedKeys: sanitized.storedKeys,
+        customEndpoints: sanitized.customEndpoints,
+        selectedModelsByProvider: sanitized.selectedModelsByProvider,
+        customInstructions: mergedInstructions,
+        autoLearnInstructions: mergedAutoLearn,
+        pinProtected,
+        vaultUnlocked: !pinProtected,
+        keyringSyncStatus: 'synced',
+      });
+      persistStateVault(get(), false);
+      safeWriteJson(
+        vaultKey(profile.uid, 'updated_at'),
+        Math.max(localUpdatedAt, remoteUpdatedAt)
+      );
+      await get().hydrateVaultWithoutPin();
     } catch {
       set({ keyringSyncStatus: 'error' });
     }
@@ -1527,12 +1693,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if (profile.isGuest) return;
     set({ keyringSyncStatus: 'loading' });
     try {
+      if (get().activeVaultNamespace !== profile.uid) {
+        await get().switchVaultNamespace(profile.uid);
+      }
+
       const remote = await loadAccountKeyringFromDrive<AccountKeyringPayload>({
         accessToken,
         folders,
       });
       if (!remote) {
-        set({ keyringSyncStatus: 'synced' });
+        const hasLocalKeys =
+          Object.keys(get().storedKeys).length > 0 ||
+          Object.keys(get().customEndpoints).length > 0;
+        if (hasLocalKeys) {
+          await get().syncAccountKeyringToDrive();
+        } else {
+          set({ keyringSyncStatus: 'synced' });
+        }
         return;
       }
 

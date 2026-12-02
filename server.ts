@@ -21,6 +21,10 @@ import {
   buildEndpointUrl,
   normalizeEndpointBaseUrl,
 } from './src/utils/endpointResolver.ts';
+import {
+  loadEncryptedKeyringFromDisk,
+  saveEncryptedKeyringToDisk,
+} from './server/keyringStore.ts';
 
 dotenv.config();
 
@@ -50,6 +54,12 @@ function loadFirebaseWebApiKey(): string {
 }
 
 const FIREBASE_WEB_API_KEY = loadFirebaseWebApiKey();
+const KEYRING_DATA_DIR = path.resolve(__dirname, '.data', 'keyrings');
+const KEYRING_MASTER_SECRET =
+  process.env.CLOUD_KEYRING_SECRET ||
+  process.env.SESSION_SECRET ||
+  FIREBASE_WEB_API_KEY ||
+  'nou-ai-local-keyring-secret-v1';
 
 // Strict allowlist of external LLM provider endpoints (prevents SSRF)
 const ALLOWED_PROVIDER_BASES: Record<string, string> = {
@@ -265,6 +275,67 @@ async function startServer() {
       email: caller.email,
       serverKeyAvailable: Boolean(caller.isOwner && process.env.GEMINI_API_KEY),
     });
+  });
+
+  /**
+   * Loads the authenticated Google user's encrypted API keyring & workspace instructions
+   * so keys saved on one browser/device automatically sync across all sessions.
+   */
+  app.get('/api/account/keyring', async (req: Request, res: Response) => {
+    const caller = await verifyFirebaseCaller(req);
+    if (!caller) {
+      res.status(401).json({ error: 'Authentication required to load account keyring.' });
+      return;
+    }
+    try {
+      const record = loadEncryptedKeyringFromDisk<Record<string, unknown>>(
+        KEYRING_DATA_DIR,
+        caller.uid,
+        KEYRING_MASTER_SECRET
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        keyring: record?.payload ?? null,
+        updatedAt: record?.updatedAt ?? null,
+      });
+    } catch {
+      res.status(500).json({ error: 'Unable to read encrypted account keyring.' });
+    }
+  });
+
+  /**
+   * Persists the authenticated Google user's encrypted API keyring & workspace instructions
+   * at rest using AES-256-GCM bound to their verified Firebase UID.
+   */
+  app.put('/api/account/keyring', async (req: Request, res: Response) => {
+    const caller = await verifyFirebaseCaller(req);
+    if (!caller) {
+      res.status(401).json({ error: 'Authentication required to save account keyring.' });
+      return;
+    }
+    const body = req.body as { keyring?: unknown } | undefined;
+    if (!body || typeof body.keyring !== 'object' || body.keyring === null || Array.isArray(body.keyring)) {
+      res.status(400).json({ error: 'Invalid keyring payload.' });
+      return;
+    }
+    const serializedSize = Buffer.byteLength(JSON.stringify(body.keyring), 'utf8');
+    if (serializedSize > 512 * 1024) {
+      res.status(413).json({ error: 'Keyring payload exceeds maximum allowed size.' });
+      return;
+    }
+    try {
+      const updatedAt = saveEncryptedKeyringToDisk(
+        KEYRING_DATA_DIR,
+        caller.uid,
+        KEYRING_MASTER_SECRET,
+        body.keyring
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, updatedAt });
+    } catch {
+      res.status(500).json({ error: 'Unable to save encrypted account keyring.' });
+    }
   });
 
   /**
