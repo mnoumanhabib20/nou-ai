@@ -115,6 +115,8 @@ export interface ProviderConfig {
   availableModels: ModelOption[];
 }
 
+export type QuotaStatus = 'active' | 'exhausted' | 'rate_limited' | 'unknown';
+
 export interface StoredProviderKey {
   provider: ProviderId;
   encryptedKey: string;
@@ -127,6 +129,15 @@ export interface StoredProviderKey {
   selectedModel?: string;
   tokenAllowance?: number;
   tokensUsed?: number;
+  quotaStatus?: QuotaStatus;
+  quotaMessage?: string;
+  realCreditsUsd?: number;
+  realRateLimitRemainingTokens?: number;
+  realRateLimitLimitTokens?: number;
+  realRateLimitRemainingRequests?: number;
+  realRateLimitLimitRequests?: number;
+  quotaUpdatedAt?: number;
+  exhaustedModels?: string[];
 }
 
 export interface CustomEndpointConfig {
@@ -145,6 +156,15 @@ export interface CustomEndpointConfig {
   lastLatencyMs?: number;
   tokenAllowance?: number;
   tokensUsed?: number;
+  quotaStatus?: QuotaStatus;
+  quotaMessage?: string;
+  realCreditsUsd?: number;
+  realRateLimitRemainingTokens?: number;
+  realRateLimitLimitTokens?: number;
+  realRateLimitRemainingRequests?: number;
+  realRateLimitLimitRequests?: number;
+  quotaUpdatedAt?: number;
+  exhaustedModels?: string[];
 }
 
 export interface GenerationParams {

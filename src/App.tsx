@@ -13,11 +13,16 @@ import {
   signInBasicGoogle,
   signOutGoogle,
 } from './services/googleDriveService';
+import {
+  subscribeUserChats,
+  subscribeWorkspaceKeyring,
+} from './services/firestoreSyncService';
 import { useWorkspaceStore } from './store/useWorkspaceStore';
 import type { UserProfile } from './types';
 import { formatToolConnectionError } from './utils/toolErrorHelpers';
 
 export default function App() {
+  const user = useWorkspaceStore((s) => s.user);
   const hasEnteredWorkspace = useWorkspaceStore((s) => s.hasEnteredWorkspace);
   const isApiKeyModalOpen = useWorkspaceStore((s) => s.isApiKeyModalOpen);
   const isDriveModalOpen = useWorkspaceStore((s) => s.isDriveModalOpen);
@@ -37,6 +42,9 @@ export default function App() {
   const hydrateVaultWithoutPin = useWorkspaceStore((s) => s.hydrateVaultWithoutPin);
   const hydrateAccountFromCloud = useWorkspaceStore((s) => s.hydrateAccountFromCloud);
   const hydrateAccountFromDrive = useWorkspaceStore((s) => s.hydrateAccountFromDrive);
+  const applyRemoteFirestoreKeyring = useWorkspaceStore((s) => s.applyRemoteFirestoreKeyring);
+  const applyRemoteFirestoreChats = useWorkspaceStore((s) => s.applyRemoteFirestoreChats);
+  const syncRouteFromHash = useWorkspaceStore((s) => s.syncRouteFromHash);
   const syncSystemTheme = useWorkspaceStore((s) => s.syncSystemTheme);
 
   const [authError, setAuthError] = useState<string | null>(null);
@@ -99,11 +107,41 @@ export default function App() {
       }
     );
 
+    const handleHashChange = () => syncRouteFromHash();
+    window.addEventListener('hashchange', handleHashChange);
+
     return () => {
       mediaQuery?.removeEventListener?.('change', handleSystemThemeChange);
+      window.removeEventListener('hashchange', handleHashChange);
       unsubscribe();
     };
   }, []);
+
+  useEffect(() => {
+    if (!user || user.isGuest) return;
+    const unsubKeyring = subscribeWorkspaceKeyring(
+      user.uid,
+      (remote) => {
+        void applyRemoteFirestoreKeyring(remote);
+      },
+      () => {
+        // Real-time listener errors are handled gracefully without crashing UI
+      }
+    );
+    const unsubChats = subscribeUserChats(
+      user.uid,
+      (remoteChats) => {
+        applyRemoteFirestoreChats(remoteChats);
+      },
+      () => {
+        // Real-time listener errors are handled gracefully without crashing UI
+      }
+    );
+    return () => {
+      unsubKeyring();
+      unsubChats();
+    };
+  }, [user?.uid, user?.isGuest, applyRemoteFirestoreKeyring, applyRemoteFirestoreChats]);
 
   /**
    * Standard Google Sign-In uses basic profile/email scopes so unverified Workspace scopes

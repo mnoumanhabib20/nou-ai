@@ -33,18 +33,28 @@ jobs:
       - name: Install dependencies
         run: |
           if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund
+            npm ci --include=dev --no-audit --no-fund
           else
-            npm install --no-audit --no-fund
+            npm install --include=dev --no-audit --no-fund
           fi
 
       - name: Typecheck
         run: npm run lint
 
+      - name: Run unit tests
+        run: npx tsx --test src/utils/logic.test.ts firestore.rules.test.ts
+
       - name: Build production bundle
         run: npm run build
         env:
           VITE_BASE_PATH: ./
+
+      - name: Ensure GitHub Pages files
+        run: |
+          touch dist/.nojekyll
+          if [ -f dist/index.html ] && [ ! -f dist/404.html ]; then
+            cp dist/index.html dist/404.html
+          fi
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

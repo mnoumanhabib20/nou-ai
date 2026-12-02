@@ -41,6 +41,12 @@ import {
   parseSseJsonLine,
   sanitizeGeminiTurns,
 } from '../utils/streamHelpers';
+import {
+  classifyQuotaError,
+  hasRealNumericQuota,
+  parseRateLimitHeaders,
+  type QuotaTelemetry,
+} from '../utils/quotaDisplay';
 import { getFirebaseIdToken } from './googleDriveService';
 
 export interface RouteStreamOptions {
@@ -67,6 +73,10 @@ export interface RouteStreamOptions {
   onGroundingSources?: (sources: GroundingSource[]) => void;
   onFailover?: (notice: FailoverNotice) => void;
   onModelAdopted?: (providerId: ProviderId | string, newModel: string) => void;
+  onProviderQuotaUpdate?: (
+    providerOrCustomId: string,
+    update: Partial<QuotaTelemetry> & { exhaustedModel?: string }
+  ) => void;
 }
 
 export interface RouteStreamResult {
@@ -244,6 +254,7 @@ async function streamServerGemini(params: {
   signal?: AbortSignal;
   onChunk: (text: string) => void;
   onGrounding?: (sources: GroundingSource[]) => void;
+  onHeaders?: (headers: Headers) => void;
 }): Promise<string> {
   const idToken = await getFirebaseIdToken();
   if (!idToken) {
@@ -274,6 +285,8 @@ async function streamServerGemini(params: {
       }),
       signal: attempt.signal,
     });
+
+    params.onHeaders?.(res.headers);
 
     const ct = res.headers.get('content-type') || '';
     if (res.status === 404 || ct.includes('text/html')) {
@@ -333,6 +346,7 @@ async function streamByokGemini(params: {
   signal?: AbortSignal;
   onChunk: (text: string) => void;
   onGrounding?: (sources: GroundingSource[]) => void;
+  onHeaders?: (headers: Headers) => void;
 }): Promise<string> {
   const contents = buildGeminiContents(params.messages);
 
@@ -394,6 +408,8 @@ async function streamByokGemini(params: {
         body: JSON.stringify(bodyPayload),
         signal: attempt.signal,
       });
+
+      params.onHeaders?.(res.headers);
 
       if (!res.ok) {
         const errText = await res.text().catch(() => res.statusText);
@@ -475,6 +491,7 @@ async function streamOpenAiCompatible(params: {
   maxOutputTokens?: number;
   signal?: AbortSignal;
   onChunk: (text: string) => void;
+  onHeaders?: (headers: Headers) => void;
 }): Promise<string> {
   const openAiMessages: Array<{
     role: 'system' | 'user' | 'assistant';
@@ -557,6 +574,8 @@ async function streamOpenAiCompatible(params: {
       }
     );
 
+    params.onHeaders?.(res.headers);
+
     if (!res.ok) {
       const errText = await res.text().catch(() => res.statusText);
       throw new ProviderHttpError(errText, res.status);
@@ -601,6 +620,7 @@ async function streamAnthropic(params: {
   maxOutputTokens?: number;
   signal?: AbortSignal;
   onChunk: (text: string) => void;
+  onHeaders?: (headers: Headers) => void;
 }): Promise<string> {
   const anthropicMessages = params.messages
     .filter((msg) => !msg.isError)
@@ -678,6 +698,8 @@ async function streamAnthropic(params: {
         signal: attempt.signal,
       }
     );
+
+    params.onHeaders?.(res.headers);
 
     if (!res.ok) {
       const errText = await res.text().catch(() => res.statusText);
@@ -785,6 +807,13 @@ async function executeCandidateModel(params: {
   const { candidate, modelName, effectiveSystem, messages, options, onChunk, onGrounding } =
     params;
 
+  const handleHeaders = (headers: Headers) => {
+    const telemetry = parseRateLimitHeaders(headers);
+    if (Object.keys(telemetry).length > 0) {
+      options.onProviderQuotaUpdate?.(candidate.providerId, telemetry);
+    }
+  };
+
   if (candidate.kind === 'custom' && candidate.customEndpoint && candidate.customApiKey) {
     const ep = candidate.customEndpoint;
     if (ep.protocol === 'gemini') {
@@ -801,6 +830,7 @@ async function executeCandidateModel(params: {
         signal: options.signal,
         onChunk,
         onGrounding,
+        onHeaders: handleHeaders,
       });
     }
     if (ep.protocol === 'anthropic') {
@@ -814,6 +844,7 @@ async function executeCandidateModel(params: {
         maxOutputTokens: options.maxOutputTokens,
         signal: options.signal,
         onChunk,
+        onHeaders: handleHeaders,
       });
     }
     return await streamOpenAiCompatible({
@@ -828,6 +859,7 @@ async function executeCandidateModel(params: {
       maxOutputTokens: options.maxOutputTokens,
       signal: options.signal,
       onChunk,
+      onHeaders: handleHeaders,
     });
   }
 
@@ -843,6 +875,7 @@ async function executeCandidateModel(params: {
       signal: options.signal,
       onChunk,
       onGrounding,
+      onHeaders: handleHeaders,
     });
   }
 
@@ -859,6 +892,7 @@ async function executeCandidateModel(params: {
       signal: options.signal,
       onChunk,
       onGrounding,
+      onHeaders: handleHeaders,
     });
   }
 
@@ -872,6 +906,7 @@ async function executeCandidateModel(params: {
       maxOutputTokens: options.maxOutputTokens,
       signal: options.signal,
       onChunk,
+      onHeaders: handleHeaders,
     });
   }
 
@@ -887,6 +922,7 @@ async function executeCandidateModel(params: {
     maxOutputTokens: options.maxOutputTokens,
     signal: options.signal,
     onChunk,
+    onHeaders: handleHeaders,
   });
 }
 
@@ -979,6 +1015,37 @@ export async function streamWithAutoFailover(
           },
         });
 
+        options.onProviderQuotaUpdate?.(candidate.providerId, {
+          quotaStatus: 'active',
+          quotaMessage: undefined,
+          quotaUpdatedAt: Date.now(),
+        });
+
+        // Refresh real USD balances asynchronously after spending tokens (OpenRouter / DeepSeek)
+        const postKey =
+          candidate.kind === 'custom'
+            ? candidate.customApiKey
+            : options.decryptedKeys[candidate.providerId as ProviderId];
+        const postBase =
+          candidate.kind === 'custom'
+            ? candidate.customEndpoint?.resolvedBaseUrl || ''
+            : DIRECT_PROVIDER_BASES[candidate.providerId] || '';
+        if (
+          postKey &&
+          (candidate.familyKind === 'openrouter' ||
+            candidate.familyKind === 'deepseek' ||
+            postBase.includes('openrouter.ai') ||
+            postBase.includes('deepseek.com'))
+        ) {
+          void fetchProviderCreditBalance(candidate.familyKind, postBase, postKey)
+            .then((creditUpdate) => {
+              if (Object.keys(creditUpdate).length > 0) {
+                options.onProviderQuotaUpdate?.(candidate.providerId, creditUpdate);
+              }
+            })
+            .catch(() => {});
+        }
+
         if (activeModel !== candidate.originalModel) {
           options.onModelAdopted?.(candidate.providerId, activeModel);
         }
@@ -1000,6 +1067,21 @@ export async function streamWithAutoFailover(
         const status = err instanceof ProviderHttpError ? err.status : 0;
         const message = err instanceof Error ? err.message : String(err);
         lastError = err instanceof Error ? err : new Error(message);
+
+        const classifiedQuota = classifyQuotaError(status, message);
+        if (
+          classifiedQuota.status === 'exhausted' ||
+          classifiedQuota.status === 'rate_limited'
+        ) {
+          options.onProviderQuotaUpdate?.(candidate.providerId, {
+            quotaStatus: classifiedQuota.status,
+            quotaMessage: classifiedQuota.summary,
+            quotaUpdatedAt: Date.now(),
+            exhaustedModel: activeModel,
+            realRateLimitRemainingTokens: 0,
+            ...(classifiedQuota.isBillingExhausted ? { realCreditsUsd: 0 } : {}),
+          });
+        }
 
         const canRetrySameProviderModel =
           !streamedAnyToken &&
@@ -1065,14 +1147,429 @@ export async function streamWithAutoFailover(
   throw lastError ?? new Error('All configured AI providers failed.');
 }
 
+export interface ProviderTestResult {
+  valid: boolean;
+  models: string[];
+  latencyMs?: number;
+  error?: string;
+  quota?: Partial<QuotaTelemetry>;
+}
+
+function buildFailureQuota(status: number, errorMessage: string): Partial<QuotaTelemetry> | undefined {
+  const classified = classifyQuotaError(status, errorMessage);
+  if (classified.status !== 'exhausted' && classified.status !== 'rate_limited') {
+    return undefined;
+  }
+  return {
+    quotaStatus: classified.status,
+    quotaMessage: classified.summary,
+    quotaUpdatedAt: Date.now(),
+    realRateLimitRemainingTokens: 0,
+    ...(classified.isBillingExhausted ? { realCreditsUsd: 0 } : {}),
+  };
+}
+
+export async function fetchProviderCreditBalance(
+  kind: string,
+  baseUrl: string,
+  apiKey: string
+): Promise<Partial<QuotaTelemetry>> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const cleanBase = normalizeEndpointBaseUrl(baseUrl);
+    if (kind === 'openrouter' || cleanBase.includes('openrouter.ai')) {
+      const authHeaders: Record<string, string> = {
+        Authorization: `Bearer ${apiKey}`,
+      };
+      if (typeof window !== 'undefined') {
+        authHeaders['HTTP-Referer'] = window.location.origin;
+        authHeaders['X-Title'] = 'Nou AI';
+      }
+
+      const [keyRes, creditsRes] = await Promise.all([
+        fetchWithStaticFallback(
+          '/api/llm/proxy',
+          'https://openrouter.ai/api/v1/auth/key',
+          {
+            provider: 'openrouter',
+            endpointPath: '/auth/key',
+            method: 'GET',
+            headers: authHeaders,
+          },
+          {
+            method: 'GET',
+            headers: authHeaders,
+            signal: controller.signal,
+          }
+        ).catch(() => null),
+        fetchWithStaticFallback(
+          '/api/llm/proxy',
+          'https://openrouter.ai/api/v1/credits',
+          {
+            provider: 'openrouter',
+            endpointPath: '/credits',
+            method: 'GET',
+            headers: authHeaders,
+          },
+          {
+            method: 'GET',
+            headers: authHeaders,
+            signal: controller.signal,
+          }
+        ).catch(() => null),
+      ]);
+
+      let keyLimitRemaining: number | undefined;
+      if (keyRes?.ok) {
+        const keyJson = (await keyRes.json().catch(() => ({}))) as {
+          data?: { limit_remaining?: number | null };
+        };
+        if (
+          typeof keyJson.data?.limit_remaining === 'number' &&
+          Number.isFinite(keyJson.data.limit_remaining)
+        ) {
+          keyLimitRemaining = Math.max(0, keyJson.data.limit_remaining);
+        }
+      }
+
+      let accountCreditsRemaining: number | undefined;
+      let hasPositivePurchasedCredits = false;
+      if (creditsRes?.ok) {
+        const creditsJson = (await creditsRes.json().catch(() => ({}))) as {
+          data?: { total_credits?: number | null; total_usage?: number | null };
+        };
+        const total = creditsJson.data?.total_credits;
+        const usage = creditsJson.data?.total_usage ?? 0;
+        if (typeof total === 'number' && Number.isFinite(total)) {
+          hasPositivePurchasedCredits = total > 0;
+          accountCreditsRemaining = Math.max(0, total - (Number.isFinite(usage) ? usage : 0));
+        }
+      }
+
+      const finalUsd =
+        keyLimitRemaining !== undefined
+          ? Math.min(keyLimitRemaining, accountCreditsRemaining ?? keyLimitRemaining)
+          : accountCreditsRemaining;
+
+      if (finalUsd !== undefined) {
+        const isHardZero =
+          finalUsd <= 0 && (keyLimitRemaining === 0 || hasPositivePurchasedCredits);
+        return {
+          realCreditsUsd: finalUsd,
+          quotaStatus: isHardZero ? 'exhausted' : 'active',
+          ...(isHardZero
+            ? { quotaMessage: 'OpenRouter credit balance exhausted ($0.00 left)' }
+            : {}),
+          quotaUpdatedAt: Date.now(),
+        };
+      }
+    }
+
+    if (kind === 'deepseek' || cleanBase.includes('deepseek.com')) {
+      const authHeaders = { Authorization: `Bearer ${apiKey}` };
+      const res = await fetchWithStaticFallback(
+        '/api/llm/custom-proxy',
+        'https://api.deepseek.com/user/balance',
+        {
+          baseUrl: 'https://api.deepseek.com',
+          endpointPath: '/user/balance',
+          method: 'GET',
+          headers: authHeaders,
+        },
+        {
+          method: 'GET',
+          headers: authHeaders,
+          signal: controller.signal,
+        }
+      );
+      if (res.ok) {
+        const json = (await res.json()) as {
+          is_available?: boolean;
+          balance_infos?: Array<{ currency?: string; total_balance?: string }>;
+        };
+        const usdEntry =
+          json.balance_infos?.find((b) => b.currency === 'USD') ?? json.balance_infos?.[0];
+        const parsedBalance = usdEntry?.total_balance ? Number(usdEntry.total_balance) : NaN;
+        if (Number.isFinite(parsedBalance)) {
+          return {
+            realCreditsUsd: Math.max(0, parsedBalance),
+            quotaStatus: json.is_available === false || parsedBalance <= 0 ? 'exhausted' : 'active',
+            ...(parsedBalance <= 0 ? { quotaMessage: 'DeepSeek account balance is $0.00' } : {}),
+            quotaUpdatedAt: Date.now(),
+          };
+        }
+        if (json.is_available === false) {
+          return {
+            realCreditsUsd: 0,
+            quotaStatus: 'exhausted',
+            quotaMessage: 'DeepSeek account credits exhausted',
+            quotaUpdatedAt: Date.now(),
+          };
+        }
+      }
+    }
+  } catch {
+    // Best-effort balance probe only
+  } finally {
+    clearTimeout(timer);
+  }
+  return {};
+}
+
+function mergeSuccessQuota(
+  headers: Headers,
+  creditTelemetry: Partial<QuotaTelemetry> = {}
+): Partial<QuotaTelemetry> {
+  const headerTelemetry = parseRateLimitHeaders(headers);
+  const merged: Partial<QuotaTelemetry> = {
+    quotaStatus: 'active',
+    quotaMessage: undefined,
+    quotaUpdatedAt: Date.now(),
+    ...headerTelemetry,
+    ...creditTelemetry,
+  };
+  return merged;
+}
+
+/**
+ * Probes real rate-limit headers and detects zero-credit keys when GET /models
+ * does not expose rate-limit or billing information.
+ */
+async function probeLiveRateLimitWindow(params: {
+  kind: 'anthropic' | 'openai-compatible' | 'gemini';
+  provider?: ProviderId;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  extraHeaders?: Record<string, string>;
+}): Promise<Partial<QuotaTelemetry>> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    if (params.kind === 'gemini') {
+      const cleanBase = normalizeEndpointBaseUrl(params.baseUrl);
+      const url = `${buildEndpointUrl(cleanBase, `/models/${params.model}:generateContent`)}?key=${encodeURIComponent(
+        params.apiKey
+      )}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+          generationConfig: { maxOutputTokens: 1 },
+        }),
+        signal: controller.signal,
+      });
+      const headerTelemetry = parseRateLimitHeaders(res.headers);
+      if (res.ok) {
+        return { quotaStatus: 'active', quotaMessage: undefined, ...headerTelemetry };
+      }
+      const errText = await res.text().catch(() => '');
+      const errMsg = extractUpstreamErrorMessage(errText, res.status, 'Gemini');
+      return buildFailureQuota(res.status, errMsg) ?? {};
+    }
+
+    if (params.kind === 'anthropic') {
+      const anthropicHeaders = {
+        'x-api-key': params.apiKey,
+        'anthropic-version': '2023-06-01',
+      };
+      const probeBody = {
+        model: params.model,
+        max_tokens: 1,
+        messages: [{ role: 'user', content: 'hi' }],
+      };
+      const res = params.provider
+        ? await fetchWithStaticFallback(
+            '/api/llm/proxy',
+            buildEndpointUrl(params.baseUrl, '/messages'),
+            {
+              provider: params.provider,
+              endpointPath: '/messages',
+              method: 'POST',
+              headers: anthropicHeaders,
+              body: probeBody,
+            },
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...anthropicHeaders,
+                'anthropic-dangerous-direct-browser-access': 'true',
+              },
+              body: JSON.stringify(probeBody),
+              signal: controller.signal,
+            }
+          )
+        : await fetchWithStaticFallback(
+            '/api/llm/custom-proxy',
+            buildEndpointUrl(params.baseUrl, '/messages'),
+            {
+              baseUrl: params.baseUrl,
+              endpointPath: '/messages',
+              method: 'POST',
+              headers: anthropicHeaders,
+              body: probeBody,
+            },
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...anthropicHeaders,
+                'anthropic-dangerous-direct-browser-access': 'true',
+              },
+              body: JSON.stringify(probeBody),
+              signal: controller.signal,
+            }
+          );
+
+      const headerTelemetry = parseRateLimitHeaders(res.headers);
+      if (res.ok) {
+        return { quotaStatus: 'active', quotaMessage: undefined, ...headerTelemetry };
+      }
+      const errText = await res.text().catch(() => '');
+      const errMsg = extractUpstreamErrorMessage(errText, res.status, 'Anthropic');
+      return buildFailureQuota(res.status, errMsg) ?? headerTelemetry;
+    }
+
+    const authHeaders: Record<string, string> = {
+      Authorization: `Bearer ${params.apiKey}`,
+      ...(params.extraHeaders ?? {}),
+    };
+    const probeBody = {
+      model: params.model,
+      messages: [{ role: 'user', content: 'hi' }],
+      max_tokens: 1,
+      stream: false,
+    };
+    const res = params.provider
+      ? await fetchWithStaticFallback(
+          '/api/llm/proxy',
+          buildEndpointUrl(params.baseUrl, '/chat/completions'),
+          {
+            provider: params.provider,
+            endpointPath: '/chat/completions',
+            method: 'POST',
+            headers: authHeaders,
+            body: probeBody,
+          },
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...authHeaders,
+            },
+            body: JSON.stringify(probeBody),
+            signal: controller.signal,
+          }
+        )
+      : await fetchWithStaticFallback(
+          '/api/llm/custom-proxy',
+          buildEndpointUrl(params.baseUrl, '/chat/completions'),
+          {
+            baseUrl: params.baseUrl,
+            endpointPath: '/chat/completions',
+            method: 'POST',
+            headers: authHeaders,
+            body: probeBody,
+          },
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...authHeaders,
+            },
+            body: JSON.stringify(probeBody),
+            signal: controller.signal,
+          }
+        );
+
+    const headerTelemetry = parseRateLimitHeaders(res.headers);
+    if (res.ok) {
+      return { quotaStatus: 'active', quotaMessage: undefined, ...headerTelemetry };
+    }
+    const errText = await res.text().catch(() => '');
+    const errMsg = extractUpstreamErrorMessage(errText, res.status, 'Provider');
+    return buildFailureQuota(res.status, errMsg) ?? headerTelemetry;
+  } catch {
+    return {};
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Silently refreshes free credit endpoints (OpenRouter / DeepSeek / custom OpenRouter & DeepSeek)
+ * with zero token consumption so real USD balances stay current across reloads and devices.
+ */
+export async function refreshFreeProviderBalances(params: {
+  decryptedKeys: Partial<Record<ProviderId, string>>;
+  customEndpoints?: CustomEndpointConfig[];
+  decryptedCustomKeys?: Record<string, string>;
+  onUpdate: (providerOrCustomId: string, update: Partial<QuotaTelemetry>) => void;
+}): Promise<void> {
+  const jobs: Promise<void>[] = [];
+
+  if (params.decryptedKeys.openrouter) {
+    jobs.push(
+      fetchProviderCreditBalance(
+        'openrouter',
+        DIRECT_PROVIDER_BASES.openrouter,
+        params.decryptedKeys.openrouter
+      ).then((update) => {
+        if (Object.keys(update).length > 0) {
+          params.onUpdate('openrouter', update);
+        }
+      })
+    );
+  }
+
+  if (params.decryptedKeys.deepseek) {
+    jobs.push(
+      fetchProviderCreditBalance(
+        'deepseek',
+        DIRECT_PROVIDER_BASES.deepseek,
+        params.decryptedKeys.deepseek
+      ).then((update) => {
+        if (Object.keys(update).length > 0) {
+          params.onUpdate('deepseek', update);
+        }
+      })
+    );
+  }
+
+  for (const ep of params.customEndpoints ?? []) {
+    const key = params.decryptedCustomKeys?.[ep.id];
+    if (!key) continue;
+    const baseLower = ep.resolvedBaseUrl.toLowerCase();
+    const kind = baseLower.includes('openrouter.ai')
+      ? 'openrouter'
+      : baseLower.includes('deepseek.com')
+      ? 'deepseek'
+      : null;
+    if (!kind) continue;
+
+    jobs.push(
+      fetchProviderCreditBalance(kind, ep.resolvedBaseUrl, key).then((update) => {
+        if (Object.keys(update).length > 0) {
+          params.onUpdate(ep.id, update);
+        }
+      })
+    );
+  }
+
+  await Promise.allSettled(jobs);
+}
+
 /**
  * Tests a provider's API connection (both owner-only Workspace Gemini and BYOK keys),
- * measures roundtrip latency, and fetches available models.
+ * measures roundtrip latency, and fetches available models + live quota telemetry.
  */
 export async function testProviderApiKey(
   provider: ProviderId,
   apiKey: string
-): Promise<{ valid: boolean; models: string[]; latencyMs?: number; error?: string }> {
+): Promise<ProviderTestResult> {
   const start = performance.now();
 
   if (provider === 'gemini-server') {
@@ -1096,16 +1593,19 @@ export async function testProviderApiKey(
         error?: string;
       };
       if (!res.ok || !data.ok) {
+        const errMsg = data.error || `Server returned HTTP ${res.status}`;
         return {
           valid: false,
           models: [],
-          error: data.error || `Server returned HTTP ${res.status}`,
+          error: errMsg,
+          quota: buildFailureQuota(res.status, errMsg),
         };
       }
       return {
         valid: true,
         models: data.models ?? PROVIDERS['gemini-server'].availableModels.map((m) => m.id),
         latencyMs: data.latencyMs ?? Math.round(performance.now() - start),
+        quota: mergeSuccessQuota(res.headers),
       };
     } catch (err: unknown) {
       return {
@@ -1129,7 +1629,14 @@ export async function testProviderApiKey(
         )}`
       );
       if (!res.ok) {
-        return { valid: false, models: [], error: `Gemini returned HTTP ${res.status}` };
+        const errText = await res.text().catch(() => '');
+        const errMsg = extractUpstreamErrorMessage(errText, res.status, 'Gemini');
+        return {
+          valid: false,
+          models: [],
+          error: errMsg,
+          quota: buildFailureQuota(res.status, errMsg),
+        };
       }
       const data = (await res.json()) as {
         models?: Array<{ name: string; supportedGenerationMethods?: string[] }>;
@@ -1142,10 +1649,23 @@ export async function testProviderApiKey(
         rawModels,
         MAX_MODELS_PER_CONNECTOR
       );
+      const finalModels =
+        models.length > 0 ? models : PROVIDERS.gemini.availableModels.map((m) => m.id);
+      let quota = mergeSuccessQuota(res.headers);
+      if (!hasRealNumericQuota(quota)) {
+        const probeTelemetry = await probeLiveRateLimitWindow({
+          kind: 'gemini',
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+          apiKey: trimmedKey,
+          model: finalModels[0] || 'gemini-3.1-flash-lite',
+        });
+        quota = { ...quota, ...probeTelemetry };
+      }
       return {
         valid: true,
-        models: models.length > 0 ? models : PROVIDERS.gemini.availableModels.map((m) => m.id),
+        models: finalModels,
         latencyMs: Math.round(performance.now() - start),
+        quota,
       };
     }
 
@@ -1173,10 +1693,12 @@ export async function testProviderApiKey(
       );
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
+        const errMsg = extractUpstreamErrorMessage(errText, res.status, 'Anthropic');
         return {
           valid: false,
           models: [],
-          error: extractUpstreamErrorMessage(errText, res.status, 'Anthropic'),
+          error: errMsg,
+          quota: buildFailureQuota(res.status, errMsg),
         };
       }
       const data = (await res.json()) as { data?: Array<{ id: string }> };
@@ -1185,10 +1707,24 @@ export async function testProviderApiKey(
         (data.data ?? []).map((m) => m.id),
         MAX_MODELS_PER_CONNECTOR
       );
+      const finalModels =
+        models.length > 0 ? models : PROVIDERS.anthropic.availableModels.map((m) => m.id);
+      let quota = mergeSuccessQuota(res.headers);
+      if (!hasRealNumericQuota(quota)) {
+        const probeTelemetry = await probeLiveRateLimitWindow({
+          kind: 'anthropic',
+          provider: 'anthropic',
+          baseUrl: DIRECT_PROVIDER_BASES.anthropic,
+          apiKey: trimmedKey,
+          model: finalModels[0] || PROVIDERS.anthropic.defaultModel,
+        });
+        quota = { ...quota, ...probeTelemetry };
+      }
       return {
         valid: true,
-        models: models.length > 0 ? models : PROVIDERS.anthropic.availableModels.map((m) => m.id),
+        models: finalModels,
         latencyMs: Math.round(performance.now() - start),
+        quota,
       };
     }
 
@@ -1250,42 +1786,76 @@ export async function testProviderApiKey(
           }
         );
         if (chatRes.ok) {
+          const creditTelemetry = await fetchProviderCreditBalance(provider, directBase, trimmedKey);
           return {
             valid: true,
             models: PROVIDERS[provider].availableModels.map((m) => m.id),
             latencyMs: Math.round(performance.now() - start),
+            quota: mergeSuccessQuota(chatRes.headers, creditTelemetry),
           };
         }
         const chatErrText = await chatRes.text().catch(() => '');
+        const errMsg = extractUpstreamErrorMessage(
+          chatErrText,
+          chatRes.status,
+          PROVIDERS[provider].shortName
+        );
         return {
           valid: false,
           models: [],
-          error: extractUpstreamErrorMessage(
-            chatErrText,
-            chatRes.status,
-            PROVIDERS[provider].shortName
-          ),
+          error: errMsg,
+          quota: buildFailureQuota(chatRes.status, errMsg),
         };
       }
 
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
+        const errMsg = extractUpstreamErrorMessage(
+          errText,
+          res.status,
+          PROVIDERS[provider].shortName
+        );
         return {
           valid: false,
           models: [],
-          error: extractUpstreamErrorMessage(errText, res.status, PROVIDERS[provider].shortName),
+          error: errMsg,
+          quota: buildFailureQuota(res.status, errMsg),
         };
       }
-      const data = (await res.json()) as { data?: Array<{ id: string }> };
+      const [data, creditTelemetry] = await Promise.all([
+        res.json() as Promise<{ data?: Array<{ id: string }> }>,
+        fetchProviderCreditBalance(provider, directBase, trimmedKey),
+      ]);
       const models = rankAndFilterModels(
         provider,
         (data.data ?? []).map((m) => m.id),
         MAX_MODELS_PER_CONNECTOR
       );
+      const finalModels =
+        models.length > 0 ? models : PROVIDERS[provider].availableModels.map((m) => m.id);
+      let quota = mergeSuccessQuota(res.headers, creditTelemetry);
+      if (!hasRealNumericQuota(quota)) {
+        const probeTelemetry = await probeLiveRateLimitWindow({
+          kind: 'openai-compatible',
+          provider,
+          baseUrl: directBase,
+          apiKey: trimmedKey,
+          model: finalModels[0] || PROVIDERS[provider].defaultModel,
+          extraHeaders:
+            provider === 'openrouter' && typeof window !== 'undefined'
+              ? {
+                  'HTTP-Referer': window.location.origin,
+                  'X-Title': 'Nou AI',
+                }
+              : undefined,
+        });
+        quota = { ...quota, ...probeTelemetry };
+      }
       return {
         valid: true,
-        models: models.length > 0 ? models : PROVIDERS[provider].availableModels.map((m) => m.id),
+        models: finalModels,
         latencyMs: Math.round(performance.now() - start),
+        quota,
       };
     }
 
@@ -1301,14 +1871,14 @@ export async function testProviderApiKey(
 
 /**
  * Tests any user-connected provider link (Gemini / Anthropic / OpenAI-compatible HTTPS API)
- * and fetches available models.
+ * and fetches available models + live quota telemetry.
  */
 export async function testCustomEndpoint(params: {
   resolvedBaseUrl: string;
   protocol: EndpointProtocol;
   apiKey: string;
   model?: string;
-}): Promise<{ valid: boolean; models: string[]; latencyMs?: number; error?: string }> {
+}): Promise<ProviderTestResult> {
   const start = performance.now();
   const trimmedKey = params.apiKey.trim();
   if (!trimmedKey) {
@@ -1327,10 +1897,12 @@ export async function testCustomEndpoint(params: {
       );
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
+        const errMsg = extractUpstreamErrorMessage(errText, res.status, 'Gemini');
         return {
           valid: false,
           models: [],
-          error: extractUpstreamErrorMessage(errText, res.status, 'Gemini'),
+          error: errMsg,
+          quota: buildFailureQuota(res.status, errMsg),
         };
       }
       const data = (await res.json()) as {
@@ -1340,13 +1912,25 @@ export async function testCustomEndpoint(params: {
         .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
         .map((m) => m.name.replace(/^models\//, ''));
       const models = rankAndFilterModels('gemini', rawModels, MAX_MODELS_PER_CONNECTOR);
+      const finalModels =
+        models.length > 0
+          ? models
+          : ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
+      let quota = mergeSuccessQuota(res.headers);
+      if (!hasRealNumericQuota(quota)) {
+        const probeTelemetry = await probeLiveRateLimitWindow({
+          kind: 'gemini',
+          baseUrl: cleanBase,
+          apiKey: trimmedKey,
+          model: params.model?.trim() || finalModels[0],
+        });
+        quota = { ...quota, ...probeTelemetry };
+      }
       return {
         valid: true,
-        models:
-          models.length > 0
-            ? models
-            : ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
+        models: finalModels,
         latencyMs: Math.round(performance.now() - start),
+        quota,
       };
     }
 
@@ -1405,22 +1989,27 @@ export async function testCustomEndpoint(params: {
             valid: true,
             models: [probeModel, 'claude-3-5-haiku-latest'],
             latencyMs: Math.round(performance.now() - start),
+            quota: mergeSuccessQuota(msgRes.headers),
           };
         }
         const msgErrText = await msgRes.text().catch(() => '');
+        const errMsg = extractUpstreamErrorMessage(msgErrText, msgRes.status, 'Anthropic');
         return {
           valid: false,
           models: [],
-          error: extractUpstreamErrorMessage(msgErrText, msgRes.status, 'Anthropic'),
+          error: errMsg,
+          quota: buildFailureQuota(msgRes.status, errMsg),
         };
       }
 
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
+        const errMsg = extractUpstreamErrorMessage(errText, res.status, 'Anthropic');
         return {
           valid: false,
           models: [],
-          error: extractUpstreamErrorMessage(errText, res.status, 'Anthropic'),
+          error: errMsg,
+          quota: buildFailureQuota(res.status, errMsg),
         };
       }
       const data = (await res.json()) as { data?: Array<{ id: string }> };
@@ -1429,13 +2018,25 @@ export async function testCustomEndpoint(params: {
         (data.data ?? []).map((m) => m.id),
         MAX_MODELS_PER_CONNECTOR
       );
+      const finalModels =
+        models.length > 0
+          ? models
+          : PROVIDERS.anthropic.availableModels.map((m) => m.id);
+      let quota = mergeSuccessQuota(res.headers);
+      if (!hasRealNumericQuota(quota)) {
+        const probeTelemetry = await probeLiveRateLimitWindow({
+          kind: 'anthropic',
+          baseUrl: cleanBase,
+          apiKey: trimmedKey,
+          model: params.model?.trim() || finalModels[0],
+        });
+        quota = { ...quota, ...probeTelemetry };
+      }
       return {
         valid: true,
-        models:
-          models.length > 0
-            ? models
-            : PROVIDERS.anthropic.availableModels.map((m) => m.id),
+        models: finalModels,
         latencyMs: Math.round(performance.now() - start),
+        quota,
       };
     }
 
@@ -1461,6 +2062,16 @@ export async function testCustomEndpoint(params: {
         headers: authHeaders,
       }
     );
+
+    const inferredKind: ModelFamilyKind = cleanBase.includes('openai.com')
+      ? 'openai'
+      : cleanBase.includes('groq.com')
+      ? 'groq'
+      : cleanBase.includes('openrouter.ai')
+      ? 'openrouter'
+      : cleanBase.includes('deepseek.com')
+      ? 'deepseek'
+      : 'openai-compatible';
 
     // If GET /models is rejected with 404/405/501 by a gateway/provider, probe POST /chat/completions
     if (!res.ok && shouldProbeChatCompletionFallback(res.status)) {
@@ -1492,49 +2103,71 @@ export async function testCustomEndpoint(params: {
       );
 
       if (chatRes.ok) {
+        const creditTelemetry = await fetchProviderCreditBalance(
+          inferredKind,
+          cleanBase,
+          trimmedKey
+        );
         return {
           valid: true,
           models: [probeModel],
           latencyMs: Math.round(performance.now() - start),
+          quota: mergeSuccessQuota(chatRes.headers, creditTelemetry),
         };
       }
 
       const chatErrText = await chatRes.text().catch(() => '');
+      const errMsg = extractUpstreamErrorMessage(chatErrText, chatRes.status, 'Provider');
       return {
         valid: false,
         models: [],
-        error: extractUpstreamErrorMessage(chatErrText, chatRes.status, 'Provider'),
+        error: errMsg,
+        quota: buildFailureQuota(chatRes.status, errMsg),
       };
     }
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
+      const errMsg = extractUpstreamErrorMessage(errText, res.status, 'Provider');
       return {
         valid: false,
         models: [],
-        error: extractUpstreamErrorMessage(errText, res.status, 'Provider'),
+        error: errMsg,
+        quota: buildFailureQuota(res.status, errMsg),
       };
     }
 
-    const data = (await res.json()) as { data?: Array<{ id: string }> };
-    const inferredKind: ModelFamilyKind = cleanBase.includes('openai.com')
-      ? 'openai'
-      : cleanBase.includes('groq.com')
-      ? 'groq'
-      : cleanBase.includes('openrouter.ai')
-      ? 'openrouter'
-      : cleanBase.includes('deepseek.com')
-      ? 'deepseek'
-      : 'openai-compatible';
+    const [data, creditTelemetry] = await Promise.all([
+      res.json() as Promise<{ data?: Array<{ id: string }> }>,
+      fetchProviderCreditBalance(inferredKind, cleanBase, trimmedKey),
+    ]);
     const models = rankAndFilterModels(
       inferredKind,
       (data.data ?? []).map((m) => m.id),
       MAX_MODELS_PER_CONNECTOR
     );
+    let quota = mergeSuccessQuota(res.headers, creditTelemetry);
+    if (!hasRealNumericQuota(quota)) {
+      const probeTelemetry = await probeLiveRateLimitWindow({
+        kind: 'openai-compatible',
+        baseUrl: cleanBase,
+        apiKey: trimmedKey,
+        model: params.model?.trim() || models[0] || 'gpt-4o-mini',
+        extraHeaders:
+          cleanBase.includes('openrouter.ai') && typeof window !== 'undefined'
+            ? {
+                'HTTP-Referer': window.location.origin,
+                'X-Title': 'Nou AI',
+              }
+            : undefined,
+      });
+      quota = { ...quota, ...probeTelemetry };
+    }
     return {
       valid: true,
       models,
       latencyMs: Math.round(performance.now() - start),
+      quota,
     };
   } catch (err: unknown) {
     return {

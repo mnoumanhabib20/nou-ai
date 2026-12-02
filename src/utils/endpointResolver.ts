@@ -1,4 +1,4 @@
-import type { EndpointProtocol } from '../types';
+import type { EndpointProtocol } from '../types/index.ts';
 
 export interface ResolvedProviderLink {
   valid: boolean;

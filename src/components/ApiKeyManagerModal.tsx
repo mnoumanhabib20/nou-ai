@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   ArrowDown,
@@ -16,7 +16,7 @@ import {
   Link2,
   Loader2,
   Lock,
-  Plus,
+  RefreshCw,
   ShieldCheck,
   Trash2,
   Unlock,
@@ -25,10 +25,14 @@ import {
   XCircle,
 } from 'lucide-react';
 import { PROVIDERS, USER_KEY_PROVIDERS } from '../constants/providers';
-import { testCustomEndpoint, testProviderApiKey } from '../services/llmRouter';
+import {
+  refreshFreeProviderBalances,
+  testCustomEndpoint,
+  testProviderApiKey,
+} from '../services/llmRouter';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import type { ProviderId } from '../types';
-import { calculateTokenBudget, formatCompactTokens } from '../utils/contextGuard';
+import { formatCompactTokens } from '../utils/contextGuard';
 import { maskApiKey } from '../utils/cryptoVault';
 import {
   isDeprecatedGeminiModel,
@@ -42,6 +46,7 @@ import {
   QUICK_PROVIDER_LINKS,
   resolveProviderLink,
 } from '../utils/endpointResolver';
+import { formatProviderQuotaSummary } from '../utils/quotaDisplay';
 
 interface ApiKeyManagerModalProps {
   isOpen: boolean;
@@ -63,21 +68,32 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const customEndpoints = useWorkspaceStore((s) => s.customEndpoints);
   const decryptedCustomKeys = useWorkspaceStore((s) => s.decryptedCustomKeys);
   const selectedModelsByProvider = useWorkspaceStore((s) => s.selectedModelsByProvider);
-  const workspaceTokenAllowance = useWorkspaceStore((s) => s.workspaceTokenAllowance);
   const workspaceTokensUsed = useWorkspaceStore((s) => s.workspaceTokensUsed);
+  const workspaceQuotaStatus = useWorkspaceStore((s) => s.workspaceQuotaStatus);
+  const workspaceQuotaMessage = useWorkspaceStore((s) => s.workspaceQuotaMessage);
+  const workspaceRateLimitRemainingTokens = useWorkspaceStore(
+    (s) => s.workspaceRateLimitRemainingTokens
+  );
+  const workspaceRateLimitLimitTokens = useWorkspaceStore(
+    (s) => s.workspaceRateLimitLimitTokens
+  );
+  const workspaceRateLimitRemainingRequests = useWorkspaceStore(
+    (s) => s.workspaceRateLimitRemainingRequests
+  );
+  const workspaceRateLimitLimitRequests = useWorkspaceStore(
+    (s) => s.workspaceRateLimitLimitRequests
+  );
   const pinProtected = useWorkspaceStore((s) => s.pinProtected);
   const vaultUnlocked = useWorkspaceStore((s) => s.vaultUnlocked);
 
   const setPriorityOrder = useWorkspaceStore((s) => s.setPriorityOrder);
   const setSelectedModelForProvider = useWorkspaceStore((s) => s.setSelectedModelForProvider);
-  const setProviderTokenAllowance = useWorkspaceStore((s) => s.setProviderTokenAllowance);
-  const addTokensToProvider = useWorkspaceStore((s) => s.addTokensToProvider);
   const saveProviderKey = useWorkspaceStore((s) => s.saveProviderKey);
   const removeProviderKey = useWorkspaceStore((s) => s.removeProviderKey);
   const saveCustomEndpoint = useWorkspaceStore((s) => s.saveCustomEndpoint);
   const removeCustomEndpoint = useWorkspaceStore((s) => s.removeCustomEndpoint);
   const setCustomEndpointModel = useWorkspaceStore((s) => s.setCustomEndpointModel);
-  const addTokensToCustomEndpoint = useWorkspaceStore((s) => s.addTokensToCustomEndpoint);
+  const updateProviderQuotaStatus = useWorkspaceStore((s) => s.updateProviderQuotaStatus);
   const unlockVaultWithPin = useWorkspaceStore((s) => s.unlockVaultWithPin);
   const enablePinProtection = useWorkspaceStore((s) => s.enablePinProtection);
   const disablePinProtection = useWorkspaceStore((s) => s.disablePinProtection);
@@ -98,7 +114,6 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
 
   // Standard built-in provider state
   const [draftInputs, setDraftInputs] = useState<Partial<Record<ProviderId, string>>>({});
-  const [draftTokens, setDraftTokens] = useState<Partial<Record<ProviderId, string>>>({});
   const [testingProvider, setTestingProvider] = useState<ProviderId | null>(null);
   const [testMessages, setTestMessages] = useState<
     Partial<Record<ProviderId, { ok: boolean; text: string }>>
@@ -106,14 +121,74 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
+  const [isRefreshingAllQuotas, setIsRefreshingAllQuotas] = useState(false);
 
   const resolvedLink = useMemo(() => resolveProviderLink(linkUrl), [linkUrl]);
   const apiKeyGuide = useMemo(() => getProviderApiKeyGuide(linkUrl), [linkUrl]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    void refreshFreeProviderBalances({
+      decryptedKeys,
+      customEndpoints: Object.values(customEndpoints),
+      decryptedCustomKeys,
+      onUpdate: (id, update) => {
+        updateProviderQuotaStatus(id, update);
+      },
+    });
+  }, [isOpen, decryptedKeys, customEndpoints, decryptedCustomKeys, updateProviderQuotaStatus]);
 
   if (!isOpen) return null;
 
   const isGuestSession = !user || user.isGuest;
   const customList = Object.values(customEndpoints);
+
+  const handleRefreshAllQuotas = async () => {
+    setIsRefreshingAllQuotas(true);
+    try {
+      await refreshFreeProviderBalances({
+        decryptedKeys,
+        customEndpoints: customList,
+        decryptedCustomKeys,
+        onUpdate: (id, update) => {
+          updateProviderQuotaStatus(id, update);
+        },
+      });
+      for (const pid of USER_KEY_PROVIDERS) {
+        const key = decryptedKeys[pid];
+        if (!key || pid === 'openrouter' || pid === 'deepseek') continue;
+        const result = await testProviderApiKey(pid, key);
+        if (result.quota) {
+          updateProviderQuotaStatus(pid, result.quota);
+        } else if (result.error) {
+          updateProviderQuotaStatus(pid, { quotaMessage: result.error });
+        }
+      }
+      for (const ep of customList) {
+        const key = decryptedCustomKeys[ep.id];
+        if (
+          !key ||
+          ep.resolvedBaseUrl.includes('openrouter.ai') ||
+          ep.resolvedBaseUrl.includes('deepseek.com')
+        ) {
+          continue;
+        }
+        const result = await testCustomEndpoint({
+          resolvedBaseUrl: ep.resolvedBaseUrl,
+          protocol: ep.protocol,
+          apiKey: key,
+          model: ep.defaultModel,
+        });
+        if (result.quota) {
+          updateProviderQuotaStatus(ep.id, result.quota);
+        } else if (result.error) {
+          updateProviderQuotaStatus(ep.id, { quotaMessage: result.error });
+        }
+      }
+    } finally {
+      setIsRefreshingAllQuotas(false);
+    }
+  };
 
   const handleConnectViaLink = async (shouldTest: boolean) => {
     setLinkStatusMsg(null);
@@ -171,6 +246,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         rawKey: cleanKey,
         isValid: true,
         latencyMs: result.latencyMs,
+        quota: result.quota,
       });
       setLinkApiKey('');
       setLinkStatusMsg({
@@ -224,6 +300,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         rawKey: key,
         isValid: true,
         latencyMs: result.latencyMs,
+        quota: result.quota,
       });
       setCustomTestMsgs((prev) => ({
         ...prev,
@@ -233,6 +310,9 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         },
       }));
     } else {
+      if (result.quota) {
+        updateProviderQuotaStatus(epId, result.quota);
+      }
       setCustomTestMsgs((prev) => ({
         ...prev,
         [epId]: {
@@ -247,6 +327,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     setTestingProvider('gemini-server');
     const result = await testProviderApiKey('gemini-server', '');
     setTestingProvider(null);
+    if (result.quota) {
+      updateProviderQuotaStatus('gemini-server', result.quota);
+    } else if (result.valid) {
+      updateProviderQuotaStatus('gemini-server', {
+        quotaStatus: 'active',
+        quotaMessage: undefined,
+      });
+    }
     setTestMessages((prev) => ({
       ...prev,
       'gemini-server': result.valid
@@ -271,15 +359,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       return;
     }
 
-    const parsedAllowance = draftTokens[provider]
-      ? Number(draftTokens[provider])
-      : undefined;
-
     if (!shouldTest) {
-      await saveProviderKey(provider, rawKey, {
-        tokenAllowance:
-          parsedAllowance && !Number.isNaN(parsedAllowance) ? parsedAllowance : undefined,
-      });
+      await saveProviderKey(provider, rawKey);
       setDraftInputs((prev) => ({ ...prev, [provider]: '' }));
       setTestMessages((prev) => ({
         ...prev,
@@ -310,8 +391,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         latencyMs: result.latencyMs,
         fetchedModels: result.models,
         selectedModel,
-        tokenAllowance:
-          parsedAllowance && !Number.isNaN(parsedAllowance) ? parsedAllowance : undefined,
+        quota: result.quota,
       });
       setDraftInputs((prev) => ({ ...prev, [provider]: '' }));
       setTestMessages((prev) => ({
@@ -322,6 +402,9 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         },
       }));
     } else {
+      if (result.quota) {
+        updateProviderQuotaStatus(provider, result.quota);
+      }
       setTestMessages((prev) => ({
         ...prev,
         [provider]: {
@@ -335,7 +418,6 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const handleDeleteBuiltInKey = (provider: ProviderId, providerName: string) => {
     removeProviderKey(provider);
     setDraftInputs((prev) => ({ ...prev, [provider]: '' }));
-    setDraftTokens((prev) => ({ ...prev, [provider]: '' }));
     setTestMessages((prev) => ({
       ...prev,
       [provider]: {
@@ -388,7 +470,17 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     setPinInput('');
   };
 
-  const builtInBudget = calculateTokenBudget(workspaceTokensUsed, workspaceTokenAllowance);
+  const builtInQuota = formatProviderQuotaSummary({
+    providerId: 'gemini-server',
+    providerLabel: 'Google Gemini (Owner)',
+    usedTokens: workspaceTokensUsed,
+    quotaStatus: workspaceQuotaStatus,
+    quotaMessage: workspaceQuotaMessage,
+    realRateLimitRemainingTokens: workspaceRateLimitRemainingTokens,
+    realRateLimitLimitTokens: workspaceRateLimitLimitTokens,
+    realRateLimitRemainingRequests: workspaceRateLimitRemainingRequests,
+    realRateLimitLimitRequests: workspaceRateLimitLimitRequests,
+  });
   const builtInStatus = testMessages['gemini-server'];
 
   return (
@@ -404,14 +496,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           <div className="flex items-center gap-2.5 min-w-0">
             <KeyRound className="h-5 w-5 text-blue-600 dark:text-blue-400 shrink-0" />
             <div className="min-w-0">
-              <h2
+                <h2
                 id="api-key-modal-title"
                 className="text-sm sm:text-base font-semibold text-zinc-900 dark:text-zinc-100"
               >
-                API Keys, Provider Links & Token Budgets
+                API Keys, Provider Links & Live Quota
               </h2>
               <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                Connect any provider by link + API key, manage per-account keys, and rank failover priority.
+                Connect any provider by link + API key, inspect real account quota/credits, and rank failover priority.
               </p>
             </div>
           </div>
@@ -451,10 +543,10 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 </div>
                 <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5">
                   {isGuestSession
-                    ? 'Guest sessions never use the host key. Connect any provider link + key below, or sign in with Google to auto-load keys linked to your Google account.'
+                    ? 'Guest sessions never use the host key. Connect any provider link + key below, or sign in with Google to auto-sync keys across devices.'
                     : keyringSyncStatus === 'loading'
-                    ? 'Loading encrypted keys from your Google Drive (AI_Workspace_App)...'
-                    : 'Your API keys are isolated to this Google account and auto-synced to your personal Google Drive.'}
+                    ? 'Syncing encrypted keys, trained instructions & customizations across devices...'
+                    : 'Your API keys, trained instructions, and customizations are encrypted and synced across all your signed-in devices.'}
                 </p>
               </div>
             </div>
@@ -472,7 +564,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               !isGuestSession && (
                 <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0">
                   <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span>Drive Keyring Synced</span>
+                  <span>Cloud Account Synced</span>
                 </span>
               )
             )}
@@ -713,10 +805,18 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 <div className="grid gap-3 md:grid-cols-2">
                   {customList.map((ep) => {
                     const decrypted = decryptedCustomKeys[ep.id];
-                    const budget = calculateTokenBudget(
-                      ep.tokensUsed ?? 0,
-                      ep.tokenAllowance ?? 500_000
-                    );
+                    const quotaSummary = formatProviderQuotaSummary({
+                      providerId: ep.id,
+                      providerLabel: ep.name,
+                      usedTokens: ep.tokensUsed ?? 0,
+                      quotaStatus: ep.quotaStatus,
+                      quotaMessage: ep.quotaMessage,
+                      realCreditsUsd: ep.realCreditsUsd,
+                      realRateLimitRemainingTokens: ep.realRateLimitRemainingTokens,
+                      realRateLimitLimitTokens: ep.realRateLimitLimitTokens,
+                      realRateLimitRemainingRequests: ep.realRateLimitRemainingRequests,
+                      realRateLimitLimitRequests: ep.realRateLimitLimitRequests,
+                    });
                     const testMsg = customTestMsgs[ep.id];
                     return (
                       <div
@@ -765,7 +865,11 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                               .filter((m) => !isNonChatModel(m))
                               .slice(0, MAX_MODELS_PER_CONNECTOR)
                               .map((m) => (
-                                <option key={m} value={m}>
+                                <option
+                                  key={m}
+                                  value={m}
+                                  className="bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100"
+                                >
                                   {m}
                                 </option>
                               ))}
@@ -785,21 +889,32 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                           </button>
                         </div>
 
-                        <div className="flex items-center justify-between text-[11px] tabular-nums text-zinc-600 dark:text-zinc-400">
+                        <div
+                          title={quotaSummary.tooltip}
+                          className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums text-zinc-600 dark:text-zinc-400"
+                        >
                           <span>
-                            Used: {formatCompactTokens(budget.usedTokens)} · Left:{' '}
-                            <strong className="text-zinc-900 dark:text-zinc-100">
-                              {formatCompactTokens(budget.remainingTokens)}
-                            </strong>
+                            Session used: {formatCompactTokens(ep.tokensUsed ?? 0)}
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => addTokensToCustomEndpoint(ep.id, 500_000)}
-                            className="text-blue-600 dark:text-blue-400 font-medium hover:underline"
+                          <span
+                            className={`font-semibold ${
+                              quotaSummary.tone === 'rose'
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : quotaSummary.tone === 'amber'
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : quotaSummary.tone === 'emerald'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-zinc-700 dark:text-zinc-300'
+                            }`}
                           >
-                            +500K tokens
-                          </button>
+                            {quotaSummary.badgeText}
+                          </span>
                         </div>
+                        {ep.quotaMessage && (
+                          <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                            {ep.quotaMessage}
+                          </p>
+                        )}
 
                         {testMsg && (
                           <p
@@ -950,43 +1065,45 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             </div>
 
             {serverOwnerAuthorized && (
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-zinc-100 dark:border-zinc-800/80 text-xs">
-                <div className="flex items-center gap-4 tabular-nums">
+              <div
+                title={builtInQuota.tooltip}
+                className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-zinc-100 dark:border-zinc-800/80 text-xs"
+              >
+                <div className="flex flex-wrap items-center gap-4 tabular-nums">
                   <span className="text-zinc-600 dark:text-zinc-400">
-                    Used:{' '}
+                    Session Used:{' '}
                     <strong className="text-zinc-900 dark:text-zinc-100">
-                      {formatCompactTokens(builtInBudget.usedTokens)}
+                      {formatCompactTokens(workspaceTokensUsed)}
                     </strong>
                   </span>
-                  <span className="text-zinc-600 dark:text-zinc-400">
-                    Remaining:{' '}
-                    <strong className="text-emerald-700 dark:text-emerald-400">
-                      {formatCompactTokens(builtInBudget.remainingTokens)}
-                    </strong>
-                  </span>
-                  <span className="text-zinc-500 dark:text-zinc-400">
-                    Allowance: {formatCompactTokens(builtInBudget.allowanceTokens)}
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => addTokensToProvider('gemini-server', 250_000)}
-                    className="inline-flex items-center gap-1 rounded-md border border-zinc-200 dark:border-zinc-700 px-2 py-1 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  <span
+                    className={`font-semibold ${
+                      builtInQuota.tone === 'rose'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : builtInQuota.tone === 'amber'
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : builtInQuota.tone === 'emerald'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-zinc-700 dark:text-zinc-300'
+                    }`}
                   >
-                    <Plus className="h-3 w-3" />
-                    <span>250K tokens</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => addTokensToProvider('gemini-server', 1_000_000)}
-                    className="inline-flex items-center gap-1 rounded-md border border-zinc-200 dark:border-zinc-700 px-2 py-1 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    {builtInQuota.primaryText}
+                  </span>
+                  <a
+                    href="https://aistudio.google.com/usage"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
                   >
-                    <Plus className="h-3 w-3" />
-                    <span>1M tokens</span>
-                  </button>
+                    <span>AI Studio Usage</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
                 </div>
+                {workspaceQuotaMessage && (
+                  <span className="text-[11px] text-rose-600 dark:text-rose-400">
+                    {workspaceQuotaMessage}
+                  </span>
+                )}
               </div>
             )}
 
@@ -1010,13 +1127,25 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
 
           {/* Standard Provider Key Cards */}
           <section className="space-y-3">
-            <div>
-              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                02. Built-in Provider Vault Cards
-              </h3>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                Quick-manage keys for Gemini, OpenAI, Anthropic, Groq, OpenRouter, and DeepSeek.
-              </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                  02. Built-in Provider Vault Cards
+                </h3>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Quick-manage keys and live balances for Gemini, OpenAI, Anthropic, Groq, OpenRouter, and DeepSeek.
+                </p>
+              </div>
+              <button
+                type="button"
+                id="refresh-all-quotas-btn"
+                onClick={() => void handleRefreshAllQuotas()}
+                disabled={isRefreshingAllQuotas}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 whitespace-nowrap"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isRefreshingAllQuotas ? 'animate-spin' : ''}`} />
+                <span>{isRefreshingAllQuotas ? 'Refreshing...' : 'Refresh Live Quota'}</span>
+              </button>
             </div>
 
             <div className="grid gap-3 md:grid-cols-2">
@@ -1041,10 +1170,18 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                     ? selectedModelsByProvider[providerId]!
                     : modelChoices[0]) || cfg.defaultModel;
 
-                const providerBudget = calculateTokenBudget(
-                  saved?.tokensUsed ?? 0,
-                  saved?.tokenAllowance ?? cfg.defaultTokenAllowance
-                );
+                const quotaSummary = formatProviderQuotaSummary({
+                  providerId,
+                  providerLabel: cfg.shortName,
+                  usedTokens: saved?.tokensUsed ?? 0,
+                  quotaStatus: saved?.quotaStatus,
+                  quotaMessage: saved?.quotaMessage,
+                  realCreditsUsd: saved?.realCreditsUsd,
+                  realRateLimitRemainingTokens: saved?.realRateLimitRemainingTokens,
+                  realRateLimitLimitTokens: saved?.realRateLimitLimitTokens,
+                  realRateLimitRemainingRequests: saved?.realRateLimitRemainingRequests,
+                  realRateLimitLimitRequests: saved?.realRateLimitLimitRequests,
+                });
 
                 return (
                   <div
@@ -1121,54 +1258,51 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                       </button>
                     </div>
 
-                    {/* Token Allowance & Top-Up */}
-                    <div className="rounded-lg bg-zinc-50 dark:bg-zinc-950/60 border border-zinc-200/80 dark:border-zinc-800 px-3 py-2 space-y-2">
-                      <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+                    {/* Real Account Quota & Rate Limit Status */}
+                    <div
+                      title={quotaSummary.tooltip}
+                      className="rounded-lg bg-zinc-50 dark:bg-zinc-950/60 border border-zinc-200/80 dark:border-zinc-800 px-3 py-2 space-y-1"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
                         <span className="inline-flex items-center gap-1 text-zinc-600 dark:text-zinc-400">
                           <Coins className="h-3 w-3 text-blue-600 dark:text-blue-400" />
                           <span>
-                            Used: {formatCompactTokens(providerBudget.usedTokens)} · Remaining:{' '}
-                            <strong className="text-zinc-900 dark:text-zinc-100">
-                              {formatCompactTokens(providerBudget.remainingTokens)}
-                            </strong>
+                            Session used: {formatCompactTokens(saved?.tokensUsed ?? 0)}
                           </span>
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => addTokensToProvider(providerId, 500_000)}
-                          disabled={!saved}
-                          className="text-blue-600 dark:text-blue-400 font-medium hover:underline disabled:opacity-40"
+                        <span
+                          className={`font-semibold ${
+                            quotaSummary.tone === 'rose'
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : quotaSummary.tone === 'amber'
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : quotaSummary.tone === 'emerald'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-zinc-700 dark:text-zinc-300'
+                          }`}
                         >
-                          +500K tokens
-                        </button>
+                          {saved ? quotaSummary.badgeText : 'Not configured'}
+                        </span>
                       </div>
-
-                      <div className="flex items-center gap-2">
-                        <label
-                          htmlFor={`token-limit-${providerId}`}
-                          className="text-[11px] text-zinc-500 dark:text-zinc-400 whitespace-nowrap"
-                        >
-                          Token Limit:
-                        </label>
-                        <input
-                          id={`token-limit-${providerId}`}
-                          type="number"
-                          min={0}
-                          step={50000}
-                          value={
-                            draftTokens[providerId] ??
-                            String(saved?.tokenAllowance ?? cfg.defaultTokenAllowance)
-                          }
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setDraftTokens((prev) => ({ ...prev, [providerId]: val }));
-                            if (saved && val && !Number.isNaN(Number(val))) {
-                              setProviderTokenAllowance(providerId, Number(val));
-                            }
-                          }}
-                          className="w-28 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-0.5 text-[11px] font-mono text-zinc-900 dark:text-zinc-100 tabular-nums"
-                        />
-                      </div>
+                      {providerId === 'gemini' && saved && (
+                        <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                          <span>Google API hides remaining free/paid quota</span>
+                          <a
+                            href="https://aistudio.google.com/usage"
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 font-medium text-blue-600 dark:text-blue-400 hover:underline shrink-0"
+                          >
+                            <span>Check Usage</span>
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        </div>
+                      )}
+                      {saved?.quotaMessage && (
+                        <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                          {saved.quotaMessage}
+                        </p>
+                      )}
                     </div>
 
                     <div className="flex items-center justify-between gap-2">
@@ -1187,7 +1321,11 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                         className="min-w-0 flex-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1 text-xs text-zinc-800 dark:text-zinc-200"
                       >
                         {modelChoices.map((m) => (
-                          <option key={m} value={m}>
+                          <option
+                            key={m}
+                            value={m}
+                            className="bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100"
+                          >
                             {m}
                           </option>
                         ))}

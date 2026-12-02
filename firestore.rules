@@ -1,0 +1,218 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    function isValidWorkspaceKeyring(data, userId) {
+      return data.keys().hasAll([
+        'ownerUid',
+        'priorityOrder',
+        'storedKeys',
+        'customEndpoints',
+        'selectedModelsByProvider',
+        'customInstructions',
+        'autoLearnInstructions',
+        'pinProtected',
+        'themePreference',
+        'clientUpdatedAt',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerUid',
+        'priorityOrder',
+        'storedKeys',
+        'customEndpoints',
+        'selectedModelsByProvider',
+        'customInstructions',
+        'autoLearnInstructions',
+        'pinProtected',
+        'themePreference',
+        'integrationsMeta',
+        'workspaceTokenAllowance',
+        'clientUpdatedAt',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerUid is string
+      && data.ownerUid.size() >= 1
+      && data.ownerUid.size() <= 128
+      && data.ownerUid == userId
+      && data.ownerUid == request.auth.uid
+      && data.priorityOrder is list
+      && data.priorityOrder.size() <= 16
+      && (data.priorityOrder.size() == 0 || data.priorityOrder[0] is string)
+      && data.storedKeys is map
+      && data.storedKeys.size() <= 20
+      && data.customEndpoints is map
+      && data.customEndpoints.size() <= 40
+      && data.selectedModelsByProvider is map
+      && data.selectedModelsByProvider.size() <= 20
+      && data.customInstructions is list
+      && data.customInstructions.size() <= 200
+      && (data.customInstructions.size() == 0 || data.customInstructions[0] is map)
+      && data.autoLearnInstructions is bool
+      && data.pinProtected is bool
+      && data.themePreference is string
+      && data.themePreference.size() <= 16
+      && data.themePreference in ['system', 'light', 'dark']
+      && (!('integrationsMeta' in data) || (data.integrationsMeta is map && data.integrationsMeta.size() <= 32))
+      && (!('workspaceTokenAllowance' in data) || (data.workspaceTokenAllowance is number && data.workspaceTokenAllowance >= 0))
+      && data.clientUpdatedAt is number
+      && data.clientUpdatedAt >= 0
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidSyncedChat(data, userId, chatId) {
+      return data.keys().hasAll([
+        'ownerUid',
+        'id',
+        'title',
+        'pinned',
+        'presetId',
+        'toolMode',
+        'thinkingLevel',
+        'selectedMode',
+        'messages',
+        'clientUpdatedAt',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerUid',
+        'id',
+        'title',
+        'pinned',
+        'presetId',
+        'toolMode',
+        'thinkingLevel',
+        'selectedMode',
+        'generationParams',
+        'messages',
+        'clientUpdatedAt',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerUid is string
+      && data.ownerUid.size() >= 1
+      && data.ownerUid.size() <= 128
+      && data.ownerUid == userId
+      && data.ownerUid == request.auth.uid
+      && data.id is string
+      && data.id.size() >= 1
+      && data.id.size() <= 128
+      && data.id == chatId
+      && data.title is string
+      && data.title.size() >= 1
+      && data.title.size() <= 200
+      && data.pinned is bool
+      && data.presetId is string
+      && data.presetId.size() >= 1
+      && data.presetId.size() <= 64
+      && data.toolMode is string
+      && data.toolMode.size() >= 1
+      && data.toolMode.size() <= 64
+      && data.thinkingLevel is string
+      && data.thinkingLevel.size() <= 16
+      && data.thinkingLevel in ['low', 'medium', 'high', 'astra']
+      && data.selectedMode is string
+      && data.selectedMode.size() >= 1
+      && data.selectedMode.size() <= 128
+      && (!('generationParams' in data) || (data.generationParams is map && data.generationParams.size() <= 10))
+      && data.messages is list
+      && data.messages.size() <= 250
+      && (data.messages.size() == 0 || data.messages[0] is map)
+      && data.clientUpdatedAt is number
+      && data.clientUpdatedAt >= 0
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId}/workspace/{docId} {
+      allow get: if isOwner(userId) && isValidId(docId) && docId == 'keyring';
+      allow create: if isOwner(userId)
+        && isValidId(docId)
+        && docId == 'keyring'
+        && isValidWorkspaceKeyring(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(docId)
+        && docId == 'keyring'
+        && isValidWorkspaceKeyring(incoming(), userId)
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'priorityOrder',
+          'storedKeys',
+          'customEndpoints',
+          'selectedModelsByProvider',
+          'customInstructions',
+          'autoLearnInstructions',
+          'pinProtected',
+          'themePreference',
+          'integrationsMeta',
+          'workspaceTokenAllowance',
+          'clientUpdatedAt',
+          'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(docId) && docId == 'keyring';
+    }
+
+    match /users/{userId}/chats/{chatId} {
+      allow get: if isOwner(userId) && isValidId(chatId);
+      allow list: if isOwner(userId) && resource.data.ownerUid == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(chatId)
+        && isValidSyncedChat(incoming(), userId, chatId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(chatId)
+        && isValidSyncedChat(incoming(), userId, chatId)
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'pinned',
+          'presetId',
+          'toolMode',
+          'thinkingLevel',
+          'selectedMode',
+          'generationParams',
+          'messages',
+          'clientUpdatedAt',
+          'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(chatId);
+    }
+  }
+}

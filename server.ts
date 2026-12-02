@@ -1008,6 +1008,34 @@ async function startServer() {
       res.status(upstream.status);
       const contentType = upstream.headers.get('content-type') || 'application/json';
       res.setHeader('Content-Type', contentType);
+      const rlRemTok =
+        upstream.headers.get('x-ratelimit-remaining-tokens') ||
+        upstream.headers.get('anthropic-ratelimit-tokens-remaining') ||
+        upstream.headers.get('x-ratelimit-remaining-tokens-minute') ||
+        upstream.headers.get('x-ratelimit-remaining-tokens-month');
+      const rlLimTok =
+        upstream.headers.get('x-ratelimit-limit-tokens') ||
+        upstream.headers.get('anthropic-ratelimit-tokens-limit') ||
+        upstream.headers.get('x-ratelimit-limit-tokens-minute') ||
+        upstream.headers.get('x-ratelimit-limit-tokens-month');
+      const rlRemReq =
+        upstream.headers.get('x-ratelimit-remaining-requests') ||
+        upstream.headers.get('anthropic-ratelimit-requests-remaining') ||
+        upstream.headers.get('x-ratelimit-remaining-requests-minute') ||
+        upstream.headers.get('x-ratelimit-remaining-requests-day');
+      const rlLimReq =
+        upstream.headers.get('x-ratelimit-limit-requests') ||
+        upstream.headers.get('anthropic-ratelimit-requests-limit') ||
+        upstream.headers.get('x-ratelimit-limit-requests-minute') ||
+        upstream.headers.get('x-ratelimit-limit-requests-day');
+      if (rlRemTok) res.setHeader('X-Nou-Rl-Remaining-Tokens', rlRemTok);
+      if (rlLimTok) res.setHeader('X-Nou-Rl-Limit-Tokens', rlLimTok);
+      if (rlRemReq) res.setHeader('X-Nou-Rl-Remaining-Requests', rlRemReq);
+      if (rlLimReq) res.setHeader('X-Nou-Rl-Limit-Requests', rlLimReq);
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'X-Nou-Proxy, X-Nou-Rl-Remaining-Tokens, X-Nou-Rl-Limit-Tokens, X-Nou-Rl-Remaining-Requests, X-Nou-Rl-Limit-Requests'
+      );
 
       if (!upstream.body) {
         const text = await upstream.text();
@@ -1117,6 +1145,34 @@ async function startServer() {
       res.status(upstream.status);
       const contentType = upstream.headers.get('content-type') || 'application/json';
       res.setHeader('Content-Type', contentType);
+      const rlRemTok =
+        upstream.headers.get('x-ratelimit-remaining-tokens') ||
+        upstream.headers.get('anthropic-ratelimit-tokens-remaining') ||
+        upstream.headers.get('x-ratelimit-remaining-tokens-minute') ||
+        upstream.headers.get('x-ratelimit-remaining-tokens-month');
+      const rlLimTok =
+        upstream.headers.get('x-ratelimit-limit-tokens') ||
+        upstream.headers.get('anthropic-ratelimit-tokens-limit') ||
+        upstream.headers.get('x-ratelimit-limit-tokens-minute') ||
+        upstream.headers.get('x-ratelimit-limit-tokens-month');
+      const rlRemReq =
+        upstream.headers.get('x-ratelimit-remaining-requests') ||
+        upstream.headers.get('anthropic-ratelimit-requests-remaining') ||
+        upstream.headers.get('x-ratelimit-remaining-requests-minute') ||
+        upstream.headers.get('x-ratelimit-remaining-requests-day');
+      const rlLimReq =
+        upstream.headers.get('x-ratelimit-limit-requests') ||
+        upstream.headers.get('anthropic-ratelimit-requests-limit') ||
+        upstream.headers.get('x-ratelimit-limit-requests-minute') ||
+        upstream.headers.get('x-ratelimit-limit-requests-day');
+      if (rlRemTok) res.setHeader('X-Nou-Rl-Remaining-Tokens', rlRemTok);
+      if (rlLimTok) res.setHeader('X-Nou-Rl-Limit-Tokens', rlLimTok);
+      if (rlRemReq) res.setHeader('X-Nou-Rl-Remaining-Requests', rlRemReq);
+      if (rlLimReq) res.setHeader('X-Nou-Rl-Limit-Requests', rlLimReq);
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'X-Nou-Proxy, X-Nou-Rl-Remaining-Tokens, X-Nou-Rl-Limit-Tokens, X-Nou-Rl-Remaining-Requests, X-Nou-Rl-Limit-Requests'
+      );
 
       if (!upstream.body) {
         const text = await upstream.text();

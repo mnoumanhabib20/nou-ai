@@ -1,5 +1,5 @@
-import type { ChatMessage, ProviderId } from '../types';
-import { isModelUnavailableError } from './modelResolver';
+import type { ChatMessage, ProviderId } from '../types/index.ts';
+import { isModelUnavailableError } from './modelResolver.ts';
 
 export interface TokenCostSummary {
   inputTokens: number;

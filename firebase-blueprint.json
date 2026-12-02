@@ -1,0 +1,170 @@
+{
+  "entities": {
+    "WorkspaceKeyring": {
+      "title": "WorkspaceKeyring",
+      "description": "Account-scoped encrypted API keys, custom endpoints, trained cross-chat instructions, and workspace customizations.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "priorityOrder": {
+          "type": "array",
+          "description": "Ordered list of provider IDs used for Auto Smart Fallback."
+        },
+        "storedKeys": {
+          "type": "object",
+          "description": "Map of built-in provider IDs to AES-GCM encrypted key payloads and real quota metadata."
+        },
+        "customEndpoints": {
+          "type": "object",
+          "description": "Map of custom provider endpoint IDs to base URLs, encrypted keys, and quota status."
+        },
+        "selectedModelsByProvider": {
+          "type": "object",
+          "description": "Map of provider IDs to preferred chat model IDs."
+        },
+        "customInstructions": {
+          "type": "array",
+          "description": "Global cross-chat trained rules linked to the user account."
+        },
+        "autoLearnInstructions": {
+          "type": "boolean",
+          "description": "Whether prompts automatically extract persistent cross-chat instructions."
+        },
+        "pinProtected": {
+          "type": "boolean",
+          "description": "Whether the keyring is additionally encrypted with a user PIN."
+        },
+        "themePreference": {
+          "type": "string",
+          "enum": ["system", "light", "dark"]
+        },
+        "integrationsMeta": {
+          "type": "object",
+          "description": "Non-secret integration toggle metadata synced across devices."
+        },
+        "workspaceTokenAllowance": {
+          "type": "number",
+          "description": "Optional workspace token budget cap."
+        },
+        "clientUpdatedAt": {
+          "type": "number",
+          "description": "Client monotonic modification timestamp in milliseconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "priorityOrder",
+        "storedKeys",
+        "customEndpoints",
+        "selectedModelsByProvider",
+        "customInstructions",
+        "autoLearnInstructions",
+        "pinProtected",
+        "themePreference",
+        "clientUpdatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SyncedChat": {
+      "title": "SyncedChat",
+      "description": "Synced user conversation session enabling cross-device access and direct chat sub-link loading.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "presetId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "toolMode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "thinkingLevel": {
+          "type": "string",
+          "enum": ["low", "medium", "high", "astra"]
+        },
+        "selectedMode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "generationParams": {
+          "type": "object"
+        },
+        "messages": {
+          "type": "array"
+        },
+        "clientUpdatedAt": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "id",
+        "title",
+        "pinned",
+        "presetId",
+        "toolMode",
+        "thinkingLevel",
+        "selectedMode",
+        "messages",
+        "clientUpdatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/workspace/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceKeyring" },
+      "description": "Stores the signed-in user's account-linked encrypted API keys, trained instructions, and customizations."
+    },
+    "/users/{userId}/chats/{chatId}": {
+      "schema": { "$ref": "#/entities/SyncedChat" },
+      "description": "Stores the signed-in user's synced chat sessions for cross-device continuity and sub-link access."
+    }
+  }
+}

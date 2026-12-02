@@ -20,6 +20,7 @@ import type {
   IntegrationId,
   IntegrationState,
   ProviderId,
+  QuotaStatus,
   StoredProviderKey,
   ThemePreference,
   ThinkingLevelOption,
@@ -27,6 +28,10 @@ import type {
   UserProfile,
 } from '../types';
 import { detectArtifactsFromContent } from '../utils/artifactDetector';
+import {
+  parseChatRouteFromLocation,
+  syncBrowserChatHash,
+} from '../utils/chatUrlRouter';
 import { PROVIDER_FAILOVER_ORDER_DEFAULT } from '../utils/contextGuard';
 import {
   applyCrossChatDirectives,
@@ -41,6 +46,14 @@ import {
   upgradeDeprecatedModel,
   type ModelFamilyKind,
 } from '../utils/modelResolver';
+import type { QuotaTelemetry } from '../utils/quotaDisplay';
+import {
+  deleteChatFromFirestore,
+  loadWorkspaceKeyringFromFirestore,
+  saveChatToFirestore,
+  saveWorkspaceKeyringToFirestore,
+  type SyncedWorkspaceKeyringData,
+} from '../services/firestoreSyncService';
 
 const STORAGE_KEYS = {
   CHATS: 'nou_ai_chats_v1',
@@ -276,6 +289,7 @@ interface WorkspaceState {
   // Chats & Artifacts
   chats: ChatSession[];
   activeChatId: string;
+  pendingRouteChatId: string | null;
   artifacts: Record<string, ArtifactItem>;
   isStreaming: boolean;
 
@@ -284,7 +298,7 @@ interface WorkspaceState {
   customInstructions: CustomInstructionItem[];
   autoLearnInstructions: boolean;
 
-  // Multi-Provider Keys, Custom Endpoints, Priority Queue & Token Accounting
+  // Multi-Provider Keys, Custom Endpoints, Priority Queue & Live Quota Accounting
   priorityOrder: ProviderId[];
   storedKeys: Partial<Record<ProviderId, StoredProviderKey>>;
   decryptedKeys: Partial<Record<ProviderId, string>>;
@@ -293,9 +307,16 @@ interface WorkspaceState {
   selectedModelsByProvider: Partial<Record<ProviderId, string>>;
   workspaceTokenAllowance: number;
   workspaceTokensUsed: number;
+  workspaceQuotaStatus: QuotaStatus;
+  workspaceQuotaMessage?: string;
+  workspaceRateLimitRemainingTokens?: number;
+  workspaceRateLimitLimitTokens?: number;
+  workspaceRateLimitRemainingRequests?: number;
+  workspaceRateLimitLimitRequests?: number;
   pinProtected: boolean;
   vaultUnlocked: boolean;
   activePin: string;
+  suppressCloudPush: boolean;
 
   // Actions
   setThemePreference: (pref: ThemePreference) => void;
@@ -375,6 +396,10 @@ interface WorkspaceState {
   setProviderTokenAllowance: (provider: ProviderId, allowance: number) => void;
   addTokensToProvider: (provider: ProviderId, extraTokens: number) => void;
   recordProviderTokenUsage: (providerOrCustomId: string, usedTokens: number) => void;
+  updateProviderQuotaStatus: (
+    providerOrCustomId: string,
+    update: Partial<QuotaTelemetry> & { exhaustedModel?: string }
+  ) => void;
   saveProviderKey: (
     provider: ProviderId,
     rawKey: string,
@@ -384,6 +409,7 @@ interface WorkspaceState {
       fetchedModels?: string[];
       selectedModel?: string;
       tokenAllowance?: number;
+      quota?: Partial<QuotaTelemetry>;
     }
   ) => Promise<void>;
   removeProviderKey: (provider: ProviderId) => void;
@@ -400,6 +426,7 @@ interface WorkspaceState {
     isValid?: boolean;
     latencyMs?: number;
     tokenAllowance?: number;
+    quota?: Partial<QuotaTelemetry>;
   }) => Promise<string>;
   removeCustomEndpoint: (id: string) => void;
   setCustomEndpointModel: (id: string, modelId: string) => void;
@@ -411,7 +438,10 @@ interface WorkspaceState {
   disablePinProtection: () => Promise<void>;
   hydrateVaultWithoutPin: () => Promise<void>;
   switchVaultNamespace: (namespace: string) => Promise<void>;
+  syncRouteFromHash: () => void;
   syncAccountKeyringToDrive: () => Promise<void>;
+  applyRemoteFirestoreKeyring: (remote: SyncedWorkspaceKeyringData | null) => Promise<void>;
+  applyRemoteFirestoreChats: (remoteChats: ChatSession[]) => void;
   hydrateAccountFromCloud: (profile: UserProfile) => Promise<void>;
   hydrateAccountFromDrive: (
     accessToken: string,
@@ -421,21 +451,48 @@ interface WorkspaceState {
 }
 
 const initialChatsRaw = safeReadJson<ChatSession[]>(STORAGE_KEYS.CHATS, []);
-const initialChats = (initialChatsRaw.length > 0 ? initialChatsRaw : [createEmptyChat()]).map(
-  (c) => ({
-    ...c,
-    toolMode: c.toolMode || 'general',
-    thinkingLevel: c.thinkingLevel || 'low',
-    generationParams: c.generationParams ?? { ...DEFAULT_GENERATION_PARAMS },
-  })
-);
-const initialActiveChatId = safeReadJson<string>(
-  STORAGE_KEYS.ACTIVE_CHAT_ID,
-  initialChats[0].id
-);
-const resolvedActiveChatId = initialChats.some((c) => c.id === initialActiveChatId)
-  ? initialActiveChatId
-  : initialChats[0].id;
+const normalizedSavedChats: ChatSession[] = initialChatsRaw.map((c) => ({
+  ...c,
+  toolMode: c.toolMode || 'general',
+  thinkingLevel: c.thinkingLevel || 'low',
+  generationParams: c.generationParams ?? { ...DEFAULT_GENERATION_PARAMS },
+}));
+
+const initialRoute =
+  typeof window !== 'undefined'
+    ? parseChatRouteFromLocation(window.location)
+    : ({ kind: 'new-chat' } as const);
+
+let initialChats: ChatSession[];
+let resolvedActiveChatId: string;
+let initialPendingRouteChatId: string | null = null;
+
+if (initialRoute.kind === 'chat') {
+  const matched = normalizedSavedChats.find((c) => c.id === initialRoute.chatId);
+  if (matched) {
+    initialChats = normalizedSavedChats;
+    resolvedActiveChatId = matched.id;
+    syncBrowserChatHash({ kind: 'chat', chatId: matched.id }, { replace: true });
+  } else {
+    const fresh = createEmptyChat();
+    initialChats = [fresh, ...normalizedSavedChats];
+    resolvedActiveChatId = fresh.id;
+    initialPendingRouteChatId = initialRoute.chatId;
+  }
+} else {
+  const reusableEmpty = normalizedSavedChats.find(
+    (c) => c.messages.length === 0 && !c.draft?.trim() && !c.pinned
+  );
+  if (reusableEmpty) {
+    initialChats = normalizedSavedChats;
+    resolvedActiveChatId = reusableEmpty.id;
+  } else {
+    const fresh = createEmptyChat();
+    initialChats = [fresh, ...normalizedSavedChats];
+    resolvedActiveChatId = fresh.id;
+  }
+  syncBrowserChatHash({ kind: 'new-chat' }, { replace: true });
+}
 
 const initialThemePreference = safeReadJson<ThemePreference>(STORAGE_KEYS.THEME_PREF, 'system');
 const initialResolvedTheme = applyThemeToDocument(initialThemePreference);
@@ -475,6 +532,86 @@ function persistStateVault(state: WorkspaceState, touchTimestamp = true): void {
   });
 }
 
+const firestoreChatSyncTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function scheduleFirestoreChatSync(
+  getState: () => WorkspaceState,
+  chatId: string,
+  immediate = false
+): void {
+  const current = getState();
+  if (current.suppressCloudPush || !current.user || current.user.isGuest) return;
+  const uid = current.user.uid;
+  const chat = current.chats.find((c) => c.id === chatId);
+  if (!chat || (chat.messages.length === 0 && !chat.pinned)) return;
+
+  const existingTimer = firestoreChatSyncTimers.get(chatId);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+    firestoreChatSyncTimers.delete(chatId);
+  }
+
+  if (immediate) {
+    void saveChatToFirestore(uid, chat).catch(() => {});
+    return;
+  }
+
+  const timer = setTimeout(() => {
+    firestoreChatSyncTimers.delete(chatId);
+    const latest = getState();
+    if (latest.suppressCloudPush || !latest.user || latest.user.isGuest || latest.user.uid !== uid) {
+      return;
+    }
+    const latestChat = latest.chats.find((c) => c.id === chatId);
+    if (!latestChat || (latestChat.messages.length === 0 && !latestChat.pinned)) return;
+    void saveChatToFirestore(uid, latestChat).catch(() => {});
+  }, 800);
+  firestoreChatSyncTimers.set(chatId, timer);
+}
+
+function mergeInstructionsById(
+  localList: CustomInstructionItem[],
+  remoteList: CustomInstructionItem[]
+): CustomInstructionItem[] {
+  const byId = new Map<string, CustomInstructionItem>();
+  for (const item of remoteList) {
+    if (item && item.id) {
+      byId.set(item.id, item);
+    }
+  }
+  for (const item of localList) {
+    if (!item || !item.id) continue;
+    const existing = byId.get(item.id);
+    if (!existing || (item.updatedAt ?? item.createdAt ?? 0) >= (existing.updatedAt ?? existing.createdAt ?? 0)) {
+      byId.set(item.id, item);
+    }
+  }
+  return Array.from(byId.values()).sort(
+    (a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0)
+  );
+}
+
+function applyRemoteIntegrationsMeta(
+  current: Record<IntegrationId, IntegrationState>,
+  remoteMeta?: SyncedWorkspaceKeyringData['integrationsMeta']
+): Record<IntegrationId, IntegrationState> {
+  if (!remoteMeta) return current;
+  const next = { ...current };
+  for (const [id, meta] of Object.entries(remoteMeta)) {
+    const intId = id as IntegrationId;
+    const prev = next[intId];
+    if (!prev || !meta) continue;
+    next[intId] = {
+      ...prev,
+      enabled: typeof meta.enabled === 'boolean' ? meta.enabled : prev.enabled,
+      connected: typeof meta.connected === 'boolean' ? meta.connected : prev.connected,
+      accountLabel: meta.accountLabel ?? prev.accountLabel,
+      lastSyncedAt: meta.lastSyncedAt ?? prev.lastSyncedAt,
+    };
+  }
+  return next;
+}
+
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   user: initialGuestEntered
     ? { uid: 'guest', name: 'Guest Mode (Local)', email: 'local@nou.ai', isGuest: true }
@@ -500,6 +637,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   chats: initialChats,
   activeChatId: resolvedActiveChatId,
+  pendingRouteChatId: initialPendingRouteChatId,
   artifacts: safeReadJson<Record<string, ArtifactItem>>(STORAGE_KEYS.ARTIFACTS, {}),
   isStreaming: false,
 
@@ -524,14 +662,24 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     PROVIDERS['gemini-server'].defaultTokenAllowance
   ),
   workspaceTokensUsed: safeReadJson<number>(STORAGE_KEYS.WORKSPACE_TOKENS_USED, 0),
+  workspaceQuotaStatus: 'unknown',
+  workspaceQuotaMessage: undefined,
+  workspaceRateLimitRemainingTokens: undefined,
+  workspaceRateLimitLimitTokens: undefined,
+  workspaceRateLimitRemainingRequests: undefined,
+  workspaceRateLimitLimitRequests: undefined,
   pinProtected: Boolean(initialVault.pinProtected),
   vaultUnlocked: !initialVault.pinProtected,
   activePin: '',
+  suppressCloudPush: false,
 
   setThemePreference: (themePreference) => {
     const resolved = applyThemeToDocument(themePreference);
     safeWriteJson(STORAGE_KEYS.THEME_PREF, themePreference);
     set({ themePreference, theme: resolved });
+    if (!get().suppressCloudPush) {
+      void get().syncAccountKeyringToDrive();
+    }
   },
 
   setTheme: (theme) => {
@@ -659,6 +807,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     };
     safeWriteJson(STORAGE_KEYS.INTEGRATIONS, next);
     set({ integrations: next });
+    if (!get().suppressCloudPush) {
+      void get().syncAccountKeyringToDrive();
+    }
   },
 
   connectIntegration: (id, data) => {
@@ -676,6 +827,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     };
     safeWriteJson(STORAGE_KEYS.INTEGRATIONS, next);
     set({ integrations: next });
+    if (!get().suppressCloudPush) {
+      void get().syncAccountKeyringToDrive();
+    }
   },
 
   disconnectIntegration: (id) => {
@@ -691,6 +845,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     };
     safeWriteJson(STORAGE_KEYS.INTEGRATIONS, next);
     set({ integrations: next });
+    if (!get().suppressCloudPush) {
+      void get().syncAccountKeyringToDrive();
+    }
   },
 
   addCustomInstruction: (text, title) => {
@@ -764,35 +921,59 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const chats = [chat, ...get().chats];
     safeWriteJson(STORAGE_KEYS.CHATS, chats);
     safeWriteJson(STORAGE_KEYS.ACTIVE_CHAT_ID, chat.id);
-    set({ chats, activeChatId: chat.id, activeArtifactId: null });
+    set({ chats, activeChatId: chat.id, pendingRouteChatId: null, activeArtifactId: null });
+    syncBrowserChatHash({ kind: 'new-chat' });
     return chat.id;
   },
 
   selectChat: (chatId) => {
     safeWriteJson(STORAGE_KEYS.ACTIVE_CHAT_ID, chatId);
+    const selected = get().chats.find((c) => c.id === chatId);
     const artifacts = Object.values(get().artifacts).filter((a) => a.chatId === chatId);
     set({
       activeChatId: chatId,
+      pendingRouteChatId: null,
       activeArtifactId: artifacts.length > 0 ? artifacts[artifacts.length - 1].id : null,
     });
+    if (selected && (selected.messages.length > 0 || selected.pinned)) {
+      syncBrowserChatHash({ kind: 'chat', chatId });
+    } else {
+      syncBrowserChatHash({ kind: 'new-chat' });
+    }
   },
 
   deleteChat: (chatId) => {
+    const existingTimer = firestoreChatSyncTimers.get(chatId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      firestoreChatSyncTimers.delete(chatId);
+    }
+    const user = get().user;
+    if (user && !user.isGuest) {
+      void deleteChatFromFirestore(user.uid, chatId).catch(() => {});
+    }
     const remaining = get().chats.filter((c) => c.id !== chatId);
     const nextChats = remaining.length > 0 ? remaining : [createEmptyChat()];
     const nextActiveId =
       get().activeChatId === chatId ? nextChats[0].id : get().activeChatId;
     safeWriteJson(STORAGE_KEYS.CHATS, nextChats);
     safeWriteJson(STORAGE_KEYS.ACTIVE_CHAT_ID, nextActiveId);
-    set({ chats: nextChats, activeChatId: nextActiveId });
+    const nextActive = nextChats.find((c) => c.id === nextActiveId);
+    set({ chats: nextChats, activeChatId: nextActiveId, pendingRouteChatId: null });
+    if (nextActive && (nextActive.messages.length > 0 || nextActive.pinned)) {
+      syncBrowserChatHash({ kind: 'chat', chatId: nextActive.id });
+    } else {
+      syncBrowserChatHash({ kind: 'new-chat' });
+    }
   },
 
   togglePinChat: (chatId) => {
     const chats = get().chats.map((c) =>
-      c.id === chatId ? { ...c, pinned: !c.pinned } : c
+      c.id === chatId ? { ...c, pinned: !c.pinned, updatedAt: Date.now() } : c
     );
     safeWriteJson(STORAGE_KEYS.CHATS, chats);
     set({ chats });
+    scheduleFirestoreChatSync(get, chatId, true);
   },
 
   updateChatDraft: (chatId, draft) => {
@@ -802,31 +983,39 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   updateChatPreset: (chatId, presetId) => {
-    const chats = get().chats.map((c) => (c.id === chatId ? { ...c, presetId } : c));
+    const chats = get().chats.map((c) =>
+      c.id === chatId ? { ...c, presetId, updatedAt: Date.now() } : c
+    );
     safeWriteJson(STORAGE_KEYS.CHATS, chats);
     set({ chats });
+    scheduleFirestoreChatSync(get, chatId);
   },
 
   updateChatToolMode: (chatId, toolMode) => {
-    const chats = get().chats.map((c) => (c.id === chatId ? { ...c, toolMode } : c));
+    const chats = get().chats.map((c) =>
+      c.id === chatId ? { ...c, toolMode, updatedAt: Date.now() } : c
+    );
     safeWriteJson(STORAGE_KEYS.CHATS, chats);
     set({ chats });
+    scheduleFirestoreChatSync(get, chatId);
   },
 
   updateChatThinkingLevel: (chatId, thinkingLevel) => {
     const chats = get().chats.map((c) =>
-      c.id === chatId ? { ...c, thinkingLevel } : c
+      c.id === chatId ? { ...c, thinkingLevel, updatedAt: Date.now() } : c
     );
     safeWriteJson(STORAGE_KEYS.CHATS, chats);
     set({ chats });
+    scheduleFirestoreChatSync(get, chatId);
   },
 
   updateChatMode: (chatId, selectedMode) => {
     const chats = get().chats.map((c) =>
-      c.id === chatId ? { ...c, selectedMode } : c
+      c.id === chatId ? { ...c, selectedMode, updatedAt: Date.now() } : c
     );
     safeWriteJson(STORAGE_KEYS.CHATS, chats);
     set({ chats });
+    scheduleFirestoreChatSync(get, chatId);
   },
 
   setChatGenerationParams: (chatId, params) => {
@@ -834,6 +1023,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       c.id === chatId
         ? {
             ...c,
+            updatedAt: Date.now(),
             generationParams: {
               ...(c.generationParams ?? DEFAULT_GENERATION_PARAMS),
               ...params,
@@ -843,6 +1033,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     );
     safeWriteJson(STORAGE_KEYS.CHATS, chats);
     set({ chats });
+    scheduleFirestoreChatSync(get, chatId);
   },
 
   forkChatAtMessage: (chatId, messageId) => {
@@ -866,7 +1057,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const chats = [forkedChat, ...get().chats];
     safeWriteJson(STORAGE_KEYS.CHATS, chats);
     safeWriteJson(STORAGE_KEYS.ACTIVE_CHAT_ID, forkedChat.id);
-    set({ chats, activeChatId: forkedChat.id, activeArtifactId: null });
+    set({
+      chats,
+      activeChatId: forkedChat.id,
+      pendingRouteChatId: null,
+      activeArtifactId: null,
+    });
+    syncBrowserChatHash({ kind: 'chat', chatId: forkedChat.id });
+    scheduleFirestoreChatSync(get, forkedChat.id, true);
     return forkedChat.id;
   },
 
@@ -888,6 +1086,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     });
     safeWriteJson(STORAGE_KEYS.CHATS, chats);
     set({ chats });
+    scheduleFirestoreChatSync(get, chatId, true);
     return remainingBefore;
   },
 
@@ -907,6 +1106,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   appendMessage: (chatId, message) => {
+    const prevLength =
+      get().chats.find((c) => c.id === chatId)?.messages.length ?? 0;
     const chats = get().chats.map((c) => {
       if (c.id !== chatId) return c;
       const isFirstUserMsg = c.messages.length === 0 && message.role === 'user';
@@ -924,6 +1125,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     });
     safeWriteJson(STORAGE_KEYS.CHATS, chats);
     set({ chats });
+    if (get().activeChatId === chatId && prevLength === 0) {
+      syncBrowserChatHash({ kind: 'chat', chatId });
+    }
+    scheduleFirestoreChatSync(get, chatId, true);
   },
 
   updateMessageContent: (chatId, messageId, updater, options) => {
@@ -939,6 +1144,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       safeWriteJson(STORAGE_KEYS.CHATS, chats);
     }
     set({ chats });
+    if (!options?.skipPersist) {
+      scheduleFirestoreChatSync(get, chatId, true);
+    }
   },
 
   syncArtifactsFromMessage: (chatId, messageId, content, options) => {
@@ -1028,6 +1236,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       chats,
       activeArtifactId: lastUpdatedArtifactId ?? get().activeArtifactId,
     });
+    scheduleFirestoreChatSync(get, chatId);
   },
 
   markArtifactSyncedToDrive: (artifactId, versionNumber, driveFileId, driveWebViewLink) => {
@@ -1167,6 +1376,113 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     persistStateVault(get());
   },
 
+  updateProviderQuotaStatus: (providerOrCustomId, update) => {
+    if (providerOrCustomId === 'gemini-server') {
+      set((state) => ({
+        workspaceQuotaStatus: update.quotaStatus ?? state.workspaceQuotaStatus,
+        workspaceQuotaMessage:
+          update.quotaMessage !== undefined
+            ? update.quotaMessage
+            : update.quotaStatus === 'active'
+            ? undefined
+            : state.workspaceQuotaMessage,
+        workspaceRateLimitRemainingTokens:
+          update.realRateLimitRemainingTokens ?? state.workspaceRateLimitRemainingTokens,
+        workspaceRateLimitLimitTokens:
+          update.realRateLimitLimitTokens ?? state.workspaceRateLimitLimitTokens,
+        workspaceRateLimitRemainingRequests:
+          update.realRateLimitRemainingRequests ?? state.workspaceRateLimitRemainingRequests,
+        workspaceRateLimitLimitRequests:
+          update.realRateLimitLimitRequests ?? state.workspaceRateLimitLimitRequests,
+      }));
+      return;
+    }
+
+    const customEp = get().customEndpoints[providerOrCustomId];
+    if (customEp) {
+      const prevExhausted = customEp.exhaustedModels ?? [];
+      let nextExhausted = prevExhausted;
+      if (update.exhaustedModel) {
+        if (update.quotaStatus === 'exhausted' || update.quotaStatus === 'rate_limited') {
+          if (!prevExhausted.includes(update.exhaustedModel)) {
+            nextExhausted = [...prevExhausted, update.exhaustedModel];
+          }
+        } else if (update.quotaStatus === 'active') {
+          nextExhausted = prevExhausted.filter((m) => m !== update.exhaustedModel);
+        }
+      }
+      const nextCustom = {
+        ...get().customEndpoints,
+        [providerOrCustomId]: {
+          ...customEp,
+          quotaStatus: update.quotaStatus ?? customEp.quotaStatus,
+          quotaMessage:
+            update.quotaMessage !== undefined
+              ? update.quotaMessage
+              : update.quotaStatus === 'active'
+              ? undefined
+              : customEp.quotaMessage,
+          realCreditsUsd: update.realCreditsUsd ?? customEp.realCreditsUsd,
+          realRateLimitRemainingTokens:
+            update.realRateLimitRemainingTokens ?? customEp.realRateLimitRemainingTokens,
+          realRateLimitLimitTokens:
+            update.realRateLimitLimitTokens ?? customEp.realRateLimitLimitTokens,
+          realRateLimitRemainingRequests:
+            update.realRateLimitRemainingRequests ?? customEp.realRateLimitRemainingRequests,
+          realRateLimitLimitRequests:
+            update.realRateLimitLimitRequests ?? customEp.realRateLimitLimitRequests,
+          quotaUpdatedAt: update.quotaUpdatedAt ?? Date.now(),
+          exhaustedModels: nextExhausted.length > 0 ? nextExhausted : undefined,
+        },
+      };
+      set({ customEndpoints: nextCustom });
+      persistStateVault(get());
+      return;
+    }
+
+    const pid = providerOrCustomId as ProviderId;
+    const existing = get().storedKeys[pid];
+    if (!existing) return;
+    const prevExhausted = existing.exhaustedModels ?? [];
+    let nextExhausted = prevExhausted;
+    if (update.exhaustedModel) {
+      if (update.quotaStatus === 'exhausted' || update.quotaStatus === 'rate_limited') {
+        if (!prevExhausted.includes(update.exhaustedModel)) {
+          nextExhausted = [...prevExhausted, update.exhaustedModel];
+        }
+      } else if (update.quotaStatus === 'active') {
+        nextExhausted = prevExhausted.filter((m) => m !== update.exhaustedModel);
+      }
+    }
+
+    const nextStored = {
+      ...get().storedKeys,
+      [pid]: {
+        ...existing,
+        quotaStatus: update.quotaStatus ?? existing.quotaStatus,
+        quotaMessage:
+          update.quotaMessage !== undefined
+            ? update.quotaMessage
+            : update.quotaStatus === 'active'
+            ? undefined
+            : existing.quotaMessage,
+        realCreditsUsd: update.realCreditsUsd ?? existing.realCreditsUsd,
+        realRateLimitRemainingTokens:
+          update.realRateLimitRemainingTokens ?? existing.realRateLimitRemainingTokens,
+        realRateLimitLimitTokens:
+          update.realRateLimitLimitTokens ?? existing.realRateLimitLimitTokens,
+        realRateLimitRemainingRequests:
+          update.realRateLimitRemainingRequests ?? existing.realRateLimitRemainingRequests,
+        realRateLimitLimitRequests:
+          update.realRateLimitLimitRequests ?? existing.realRateLimitLimitRequests,
+        quotaUpdatedAt: update.quotaUpdatedAt ?? Date.now(),
+        exhaustedModels: nextExhausted.length > 0 ? nextExhausted : undefined,
+      },
+    };
+    set({ storedKeys: nextStored });
+    persistStateVault(get());
+  },
+
   saveProviderKey: async (provider, rawKey, meta) => {
     const pin = get().pinProtected ? get().activePin : undefined;
     const accountUid = resolveAccountUid(get());
@@ -1195,6 +1511,24 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         prevEntry?.tokenAllowance ??
         PROVIDERS[provider].defaultTokenAllowance,
       tokensUsed: prevEntry?.tokensUsed ?? 0,
+      quotaStatus: meta?.quota?.quotaStatus ?? (meta?.isValid ? 'active' : prevEntry?.quotaStatus),
+      quotaMessage:
+        meta?.quota?.quotaMessage !== undefined
+          ? meta.quota.quotaMessage
+          : meta?.isValid
+          ? undefined
+          : prevEntry?.quotaMessage,
+      realCreditsUsd: meta?.quota?.realCreditsUsd ?? prevEntry?.realCreditsUsd,
+      realRateLimitRemainingTokens:
+        meta?.quota?.realRateLimitRemainingTokens ?? prevEntry?.realRateLimitRemainingTokens,
+      realRateLimitLimitTokens:
+        meta?.quota?.realRateLimitLimitTokens ?? prevEntry?.realRateLimitLimitTokens,
+      realRateLimitRemainingRequests:
+        meta?.quota?.realRateLimitRemainingRequests ?? prevEntry?.realRateLimitRemainingRequests,
+      realRateLimitLimitRequests:
+        meta?.quota?.realRateLimitLimitRequests ?? prevEntry?.realRateLimitLimitRequests,
+      quotaUpdatedAt: meta?.quota?.quotaUpdatedAt ?? (meta?.isValid ? Date.now() : prevEntry?.quotaUpdatedAt),
+      exhaustedModels: meta?.isValid ? undefined : prevEntry?.exhaustedModels,
     };
 
     const nextStored = { ...get().storedKeys, [provider]: storedEntry };
@@ -1285,6 +1619,24 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       lastLatencyMs: input.latencyMs ?? prev?.lastLatencyMs,
       tokenAllowance: input.tokenAllowance ?? prev?.tokenAllowance ?? 500_000,
       tokensUsed: prev?.tokensUsed ?? 0,
+      quotaStatus: input.quota?.quotaStatus ?? (input.isValid ? 'active' : prev?.quotaStatus),
+      quotaMessage:
+        input.quota?.quotaMessage !== undefined
+          ? input.quota.quotaMessage
+          : input.isValid
+          ? undefined
+          : prev?.quotaMessage,
+      realCreditsUsd: input.quota?.realCreditsUsd ?? prev?.realCreditsUsd,
+      realRateLimitRemainingTokens:
+        input.quota?.realRateLimitRemainingTokens ?? prev?.realRateLimitRemainingTokens,
+      realRateLimitLimitTokens:
+        input.quota?.realRateLimitLimitTokens ?? prev?.realRateLimitLimitTokens,
+      realRateLimitRemainingRequests:
+        input.quota?.realRateLimitRemainingRequests ?? prev?.realRateLimitRemainingRequests,
+      realRateLimitLimitRequests:
+        input.quota?.realRateLimitLimitRequests ?? prev?.realRateLimitLimitRequests,
+      quotaUpdatedAt: input.quota?.quotaUpdatedAt ?? (input.isValid ? Date.now() : prev?.quotaUpdatedAt),
+      exhaustedModels: input.isValid ? undefined : prev?.exhaustedModels,
     };
 
     const nextCustom = { ...get().customEndpoints, [id]: entry };
@@ -1542,7 +1894,54 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     await get().hydrateVaultWithoutPin();
   },
 
+  syncRouteFromHash: () => {
+    if (typeof window === 'undefined') return;
+    const target = parseChatRouteFromLocation(window.location);
+    if (target.kind === 'chat') {
+      const matched = get().chats.find((c) => c.id === target.chatId);
+      if (matched) {
+        const artifacts = Object.values(get().artifacts).filter(
+          (a) => a.chatId === matched.id
+        );
+        safeWriteJson(STORAGE_KEYS.ACTIVE_CHAT_ID, matched.id);
+        set({
+          activeChatId: matched.id,
+          pendingRouteChatId: null,
+          activeArtifactId:
+            artifacts.length > 0 ? artifacts[artifacts.length - 1].id : null,
+        });
+      } else {
+        set({ pendingRouteChatId: target.chatId });
+      }
+      return;
+    }
+
+    const reusableEmpty = get().chats.find(
+      (c) => c.messages.length === 0 && !c.draft?.trim() && !c.pinned
+    );
+    if (reusableEmpty) {
+      safeWriteJson(STORAGE_KEYS.ACTIVE_CHAT_ID, reusableEmpty.id);
+      set({
+        activeChatId: reusableEmpty.id,
+        pendingRouteChatId: null,
+        activeArtifactId: null,
+      });
+    } else {
+      const fresh = createEmptyChat();
+      const chats = [fresh, ...get().chats];
+      safeWriteJson(STORAGE_KEYS.CHATS, chats);
+      safeWriteJson(STORAGE_KEYS.ACTIVE_CHAT_ID, fresh.id);
+      set({
+        chats,
+        activeChatId: fresh.id,
+        pendingRouteChatId: null,
+        activeArtifactId: null,
+      });
+    }
+  },
+
   syncAccountKeyringToDrive: async () => {
+    if (get().suppressCloudPush) return;
     const { user, driveFolders, decryptedKeys, decryptedCustomKeys, storedKeys, customEndpoints } =
       get();
     if (!user || user.isGuest) return;
@@ -1576,7 +1975,22 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       updatedAt,
     };
 
-    const tasks: Array<Promise<unknown>> = [saveAccountKeyringToCloud(payload)];
+    const tasks: Array<Promise<unknown>> = [
+      saveAccountKeyringToCloud(payload),
+      saveWorkspaceKeyringToFirestore(user.uid, {
+        priorityOrder: payload.priorityOrder,
+        storedKeys: payload.storedKeys,
+        customEndpoints: payload.customEndpoints,
+        selectedModelsByProvider: payload.selectedModelsByProvider,
+        customInstructions: payload.customInstructions ?? [],
+        autoLearnInstructions: Boolean(payload.autoLearnInstructions),
+        pinProtected: Boolean(payload.pinProtected),
+        themePreference: get().themePreference,
+        integrations: get().integrations,
+        workspaceTokenAllowance: get().workspaceTokenAllowance,
+        clientUpdatedAt: updatedAt,
+      }).catch(() => false),
+    ];
     const token = getInMemoryDriveToken();
     if (token && driveFolders) {
       tasks.push(
@@ -1591,11 +2005,168 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
     try {
       const results = await Promise.allSettled(tasks);
-      const anySucceeded = results.some((r) => r.status === 'fulfilled');
+      const anySucceeded = results.some((r) => r.status === 'fulfilled' && r.value !== false);
       set({ keyringSyncStatus: anySucceeded ? 'synced' : 'error' });
     } catch {
       set({ keyringSyncStatus: 'error' });
     }
+  },
+
+  applyRemoteFirestoreKeyring: async (remote) => {
+    const user = get().user;
+    if (!user || user.isGuest) return;
+
+    if (!remote) {
+      const hasLocalData =
+        Object.keys(get().storedKeys).length > 0 ||
+        Object.keys(get().customEndpoints).length > 0 ||
+        get().customInstructions.length > 0 ||
+        get().themePreference !== 'system';
+      if (hasLocalData && !get().suppressCloudPush) {
+        await get().syncAccountKeyringToDrive();
+      } else {
+        set({ keyringSyncStatus: 'synced' });
+      }
+      return;
+    }
+
+    const localUpdatedAt = safeReadJson<number>(vaultKey(user.uid, 'updated_at'), 0);
+    const remoteUpdatedAt = remote.clientUpdatedAt ?? 0;
+    const remoteIsNewer = remoteUpdatedAt >= localUpdatedAt || localUpdatedAt === 0;
+
+    const sanitized = sanitizeVaultPayload({
+      priorityOrder: remote.priorityOrder?.length ? remote.priorityOrder : get().priorityOrder,
+      storedKeys: remoteIsNewer
+        ? { ...get().storedKeys, ...(remote.storedKeys || {}) }
+        : { ...(remote.storedKeys || {}), ...get().storedKeys },
+      customEndpoints: remoteIsNewer
+        ? { ...get().customEndpoints, ...(remote.customEndpoints || {}) }
+        : { ...(remote.customEndpoints || {}), ...get().customEndpoints },
+      selectedModelsByProvider: remoteIsNewer
+        ? { ...get().selectedModelsByProvider, ...(remote.selectedModelsByProvider || {}) }
+        : { ...(remote.selectedModelsByProvider || {}), ...get().selectedModelsByProvider },
+      pinProtected:
+        typeof remote.pinProtected === 'boolean' ? remote.pinProtected : get().pinProtected,
+      updatedAt: Math.max(localUpdatedAt, remoteUpdatedAt),
+    });
+
+    const mergedInstructions = mergeInstructionsById(
+      get().customInstructions,
+      remote.customInstructions || []
+    );
+    safeWriteJson(STORAGE_KEYS.CUSTOM_INSTRUCTIONS, mergedInstructions);
+
+    const mergedAutoLearn =
+      typeof remote.autoLearnInstructions === 'boolean'
+        ? remote.autoLearnInstructions
+        : get().autoLearnInstructions;
+    safeWriteJson(STORAGE_KEYS.AUTO_LEARN_INSTRUCTIONS, mergedAutoLearn);
+
+    const nextThemePref =
+      remoteIsNewer && remote.themePreference
+        ? remote.themePreference
+        : get().themePreference;
+    const nextResolvedTheme = applyThemeToDocument(nextThemePref);
+    safeWriteJson(STORAGE_KEYS.THEME_PREF, nextThemePref);
+
+    const nextIntegrations = applyRemoteIntegrationsMeta(
+      get().integrations,
+      remote.integrationsMeta
+    );
+    safeWriteJson(STORAGE_KEYS.INTEGRATIONS, nextIntegrations);
+
+    const nextAllowance =
+      remoteIsNewer && typeof remote.workspaceTokenAllowance === 'number'
+        ? remote.workspaceTokenAllowance
+        : get().workspaceTokenAllowance;
+    safeWriteJson(STORAGE_KEYS.WORKSPACE_TOKEN_ALLOWANCE, nextAllowance);
+
+    const pinProtected = Boolean(sanitized.pinProtected);
+    set({
+      suppressCloudPush: true,
+      activeVaultNamespace: user.uid,
+      priorityOrder: sanitized.priorityOrder,
+      storedKeys: sanitized.storedKeys,
+      customEndpoints: sanitized.customEndpoints,
+      selectedModelsByProvider: sanitized.selectedModelsByProvider,
+      customInstructions: mergedInstructions,
+      autoLearnInstructions: mergedAutoLearn,
+      themePreference: nextThemePref,
+      theme: nextResolvedTheme,
+      integrations: nextIntegrations,
+      workspaceTokenAllowance: nextAllowance,
+      pinProtected,
+      vaultUnlocked: !pinProtected || Boolean(get().activePin),
+      keyringSyncStatus: 'synced',
+    });
+
+    try {
+      persistStateVault(get(), false);
+      safeWriteJson(
+        vaultKey(user.uid, 'updated_at'),
+        Math.max(localUpdatedAt, remoteUpdatedAt)
+      );
+      if (pinProtected && get().activePin) {
+        await get().unlockVaultWithPin(get().activePin);
+      } else {
+        await get().hydrateVaultWithoutPin();
+      }
+    } finally {
+      set({ suppressCloudPush: false });
+    }
+  },
+
+  applyRemoteFirestoreChats: (remoteChats) => {
+    const localChats = get().chats;
+    const mergedById = new Map<string, ChatSession>();
+    for (const c of localChats) {
+      mergedById.set(c.id, c);
+    }
+    for (const rc of remoteChats) {
+      const existing = mergedById.get(rc.id);
+      if (!existing) {
+        mergedById.set(rc.id, rc);
+      } else {
+        const useRemote =
+          (rc.updatedAt ?? 0) >= (existing.updatedAt ?? 0) ||
+          (rc.messages.length > existing.messages.length && existing.messages.length === 0);
+        if (useRemote) {
+          mergedById.set(rc.id, {
+            ...rc,
+            draft: existing.draft || rc.draft || '',
+          });
+        }
+      }
+    }
+
+    const activeId = get().activeChatId;
+    const pendingId = get().pendingRouteChatId;
+    const mergedList = Array.from(mergedById.values()).sort((a, b) => {
+      if (a.id === activeId && a.messages.length === 0 && !pendingId) return -1;
+      if (b.id === activeId && b.messages.length === 0 && !pendingId) return 1;
+      return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+    });
+
+    safeWriteJson(STORAGE_KEYS.CHATS, mergedList);
+
+    if (pendingId) {
+      const targetChat = mergedList.find((c) => c.id === pendingId);
+      if (targetChat) {
+        const chatArts = Object.values(get().artifacts).filter((a) => a.chatId === targetChat.id);
+        safeWriteJson(STORAGE_KEYS.ACTIVE_CHAT_ID, targetChat.id);
+        set({
+          chats: mergedList,
+          activeChatId: targetChat.id,
+          pendingRouteChatId: null,
+          activeArtifactId:
+            chatArts.length > 0 ? chatArts[chatArts.length - 1].id : null,
+        });
+        syncBrowserChatHash({ kind: 'chat', chatId: targetChat.id }, { replace: true });
+        return;
+      }
+    }
+
+    set({ chats: mergedList });
   },
 
   hydrateAccountFromCloud: async (profile) => {
@@ -1606,84 +2177,107 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         await get().switchVaultNamespace(profile.uid);
       }
 
-      const { keyring: remote, updatedAt: remoteServerTs, supported } =
-        await loadAccountKeyringFromCloud<AccountKeyringPayload>();
-      if (!supported) {
-        set({ keyringSyncStatus: 'synced' });
-        return;
+      const [firestoreRes, serverRes] = await Promise.allSettled([
+        loadWorkspaceKeyringFromFirestore(profile.uid),
+        loadAccountKeyringFromCloud<AccountKeyringPayload>(),
+      ]);
+
+      const firestoreRemote =
+        firestoreRes.status === 'fulfilled' ? firestoreRes.value : null;
+      const serverRemote =
+        serverRes.status === 'fulfilled' && serverRes.value.supported
+          ? serverRes.value.keyring
+          : null;
+      const serverUpdatedAt =
+        serverRes.status === 'fulfilled' ? serverRes.value.updatedAt ?? 0 : 0;
+
+      if (firestoreRemote) {
+        await get().applyRemoteFirestoreKeyring(firestoreRemote);
       }
 
-      if (!remote) {
-        // Push any existing local keys for this account up to the cloud keyring on first sign-in
-        const hasLocalKeys =
+      if (serverRemote) {
+        const localUpdatedAt = safeReadJson<number>(
+          vaultKey(profile.uid, 'updated_at'),
+          0
+        );
+        const remoteUpdatedAt = serverRemote.updatedAt ?? serverUpdatedAt ?? 0;
+        const remoteIsNewer = remoteUpdatedAt > localUpdatedAt || (!firestoreRemote && localUpdatedAt === 0);
+
+        const sanitized = sanitizeVaultPayload({
+          priorityOrder: serverRemote.priorityOrder?.length
+            ? serverRemote.priorityOrder
+            : get().priorityOrder,
+          storedKeys: remoteIsNewer
+            ? { ...get().storedKeys, ...(serverRemote.storedKeys || {}) }
+            : { ...(serverRemote.storedKeys || {}), ...get().storedKeys },
+          customEndpoints: remoteIsNewer
+            ? { ...get().customEndpoints, ...(serverRemote.customEndpoints || {}) }
+            : { ...(serverRemote.customEndpoints || {}), ...get().customEndpoints },
+          selectedModelsByProvider: {
+            ...(serverRemote.selectedModelsByProvider || {}),
+            ...get().selectedModelsByProvider,
+          },
+          pinProtected:
+            typeof serverRemote.pinProtected === 'boolean'
+              ? serverRemote.pinProtected
+              : get().pinProtected,
+          updatedAt: Math.max(localUpdatedAt, remoteUpdatedAt),
+        });
+
+        const mergedInstructions = mergeInstructionsById(
+          get().customInstructions,
+          serverRemote.customInstructions || []
+        );
+        safeWriteJson(STORAGE_KEYS.CUSTOM_INSTRUCTIONS, mergedInstructions);
+
+        const mergedAutoLearn =
+          typeof serverRemote.autoLearnInstructions === 'boolean'
+            ? serverRemote.autoLearnInstructions
+            : get().autoLearnInstructions;
+        safeWriteJson(STORAGE_KEYS.AUTO_LEARN_INSTRUCTIONS, mergedAutoLearn);
+
+        const pinProtected = Boolean(sanitized.pinProtected);
+        set({
+          activeVaultNamespace: profile.uid,
+          priorityOrder: sanitized.priorityOrder,
+          storedKeys: sanitized.storedKeys,
+          customEndpoints: sanitized.customEndpoints,
+          selectedModelsByProvider: sanitized.selectedModelsByProvider,
+          customInstructions: mergedInstructions,
+          autoLearnInstructions: mergedAutoLearn,
+          pinProtected,
+          vaultUnlocked: !pinProtected,
+          keyringSyncStatus: 'synced',
+        });
+        persistStateVault(get(), false);
+        safeWriteJson(
+          vaultKey(profile.uid, 'updated_at'),
+          Math.max(localUpdatedAt, remoteUpdatedAt)
+        );
+        await get().hydrateVaultWithoutPin();
+
+        // Backfill Firestore if it did not yet have the keyring
+        if (!firestoreRemote) {
+          await get().syncAccountKeyringToDrive();
+        }
+      } else if (!firestoreRemote) {
+        const hasLocalData =
           Object.keys(get().storedKeys).length > 0 ||
-          Object.keys(get().customEndpoints).length > 0;
-        if (hasLocalKeys) {
+          Object.keys(get().customEndpoints).length > 0 ||
+          get().customInstructions.length > 0;
+        if (hasLocalData) {
           await get().syncAccountKeyringToDrive();
         } else {
           set({ keyringSyncStatus: 'synced' });
         }
-        return;
       }
 
-      const localUpdatedAt = safeReadJson<number>(
-        vaultKey(profile.uid, 'updated_at'),
-        0
-      );
-      const remoteUpdatedAt = remote.updatedAt ?? remoteServerTs ?? 0;
-      const remoteIsNewer = remoteUpdatedAt > localUpdatedAt || localUpdatedAt === 0;
-
-      const sanitized = sanitizeVaultPayload({
-        priorityOrder: remote.priorityOrder?.length ? remote.priorityOrder : get().priorityOrder,
-        storedKeys: remoteIsNewer
-          ? remote.storedKeys || {}
-          : { ...remote.storedKeys, ...get().storedKeys },
-        customEndpoints: remoteIsNewer
-          ? remote.customEndpoints || {}
-          : { ...(remote.customEndpoints || {}), ...get().customEndpoints },
-        selectedModelsByProvider: {
-          ...(remote.selectedModelsByProvider || {}),
-          ...get().selectedModelsByProvider,
-        },
-        pinProtected:
-          typeof remote.pinProtected === 'boolean' ? remote.pinProtected : get().pinProtected,
-        updatedAt: Math.max(localUpdatedAt, remoteUpdatedAt),
-      });
-
-      const localInstructions = get().customInstructions;
-      const remoteInstructions = remote.customInstructions || [];
-      const seenInstructionIds = new Set(localInstructions.map((i) => i.id));
-      const mergedInstructions = [
-        ...localInstructions,
-        ...remoteInstructions.filter((i) => !seenInstructionIds.has(i.id)),
-      ];
-      safeWriteJson(STORAGE_KEYS.CUSTOM_INSTRUCTIONS, mergedInstructions);
-
-      const mergedAutoLearn =
-        typeof remote.autoLearnInstructions === 'boolean'
-          ? remote.autoLearnInstructions
-          : get().autoLearnInstructions;
-      safeWriteJson(STORAGE_KEYS.AUTO_LEARN_INSTRUCTIONS, mergedAutoLearn);
-
-      const pinProtected = Boolean(sanitized.pinProtected);
-      set({
-        activeVaultNamespace: profile.uid,
-        priorityOrder: sanitized.priorityOrder,
-        storedKeys: sanitized.storedKeys,
-        customEndpoints: sanitized.customEndpoints,
-        selectedModelsByProvider: sanitized.selectedModelsByProvider,
-        customInstructions: mergedInstructions,
-        autoLearnInstructions: mergedAutoLearn,
-        pinProtected,
-        vaultUnlocked: !pinProtected,
-        keyringSyncStatus: 'synced',
-      });
-      persistStateVault(get(), false);
-      safeWriteJson(
-        vaultKey(profile.uid, 'updated_at'),
-        Math.max(localUpdatedAt, remoteUpdatedAt)
-      );
-      await get().hydrateVaultWithoutPin();
+      // Push any existing local conversations with messages to Firestore so other devices receive them
+      for (const c of get().chats) {
+        if (c.messages.length > 0 || c.pinned) {
+          void saveChatToFirestore(profile.uid, c).catch(() => {});
+        }
+      }
     } catch {
       set({ keyringSyncStatus: 'error' });
     }

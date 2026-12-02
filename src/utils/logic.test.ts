@@ -61,6 +61,18 @@ import {
   parseSelectionMode,
 } from './providerRouting.ts';
 import {
+  classifyQuotaError,
+  formatProviderQuotaSummary,
+  formatRealCreditsUsd,
+  parseRateLimitHeaders,
+} from './quotaDisplay.ts';
+import {
+  buildChatRouteHash,
+  buildShareableChatUrl,
+  parseChatRouteFromLocation,
+  sanitizeChatIdParam,
+} from './chatUrlRouter.ts';
+import {
   decryptKeyringPayload,
   encryptKeyringPayload,
 } from '../../server/keyringStore.ts';
@@ -852,4 +864,118 @@ test('keyringStore encrypts and decrypts user keyring envelopes bound to user UI
     decryptKeyringPayload(envelope, 'different-user-uid', secret);
   });
 });
+
+test('quotaDisplay parses real rate-limit headers, classifies 402/429 errors, and never fabricates fake millions of tokens', () => {
+  const mockHeaders = new Headers({
+    'x-nou-rl-remaining-tokens': '14500',
+    'x-nou-rl-limit-tokens': '60000',
+    'x-nou-rl-remaining-requests': '42',
+    'x-nou-rl-limit-requests': '60',
+  });
+  const parsed = parseRateLimitHeaders(mockHeaders);
+  assert.equal(parsed.realRateLimitRemainingTokens, 14500);
+  assert.equal(parsed.realRateLimitLimitTokens, 60000);
+  assert.equal(parsed.realRateLimitRemainingRequests, 42);
+  assert.equal(parsed.realRateLimitLimitRequests, 60);
+  assert.equal(parsed.quotaStatus, 'active');
+
+  const zeroHeaders = new Headers({ 'x-ratelimit-remaining-tokens': '0' });
+  assert.equal(parseRateLimitHeaders(zeroHeaders).quotaStatus, 'rate_limited');
+
+  const billingErr = classifyQuotaError(402, 'Your credit balance is too low to access Anthropic API');
+  assert.equal(billingErr.status, 'exhausted');
+  assert.equal(billingErr.isBillingExhausted, true);
+
+  const rlErr = classifyQuotaError(429, 'Rate limit exceeded, retry in 20s');
+  assert.equal(rlErr.status, 'rate_limited');
+  assert.equal(rlErr.isRateLimited, true);
+
+  assert.equal(formatRealCreditsUsd(0), '$0.00');
+  assert.equal(formatRealCreditsUsd(0.0042), '$0.0042');
+  assert.equal(formatRealCreditsUsd(4.5), '$4.50');
+
+  const exhaustedSummary = formatProviderQuotaSummary({
+    providerId: 'gemini',
+    providerLabel: 'Gemini',
+    usedTokens: 6768,
+    quotaStatus: 'exhausted',
+  });
+  assert.equal(exhaustedSummary.primaryText, 'Exhausted · 0 left');
+  assert.equal(exhaustedSummary.tone, 'rose');
+
+  const creditsSummary = formatProviderQuotaSummary({
+    providerId: 'deepseek',
+    providerLabel: 'DeepSeek',
+    usedTokens: 1200,
+    quotaStatus: 'active',
+    realCreditsUsd: 3.25,
+  });
+  assert.equal(creditsSummary.primaryText, 'Remaining: $3.25');
+  assert.equal(creditsSummary.tone, 'emerald');
+
+  const rateLimitSummary = formatProviderQuotaSummary({
+    providerId: 'openai',
+    providerLabel: 'OpenAI',
+    usedTokens: 500,
+    quotaStatus: 'active',
+    realRateLimitRemainingTokens: 14500,
+    realRateLimitLimitTokens: 60000,
+  });
+  assert.equal(rateLimitSummary.primaryText, 'Remaining: 14.5K / 60K tok');
+  assert.equal(rateLimitSummary.tone, 'emerald');
+
+  const reqLimitSummary = formatProviderQuotaSummary({
+    providerId: 'groq',
+    providerLabel: 'Groq',
+    usedTokens: 120,
+    quotaStatus: 'active',
+    realRateLimitRemainingRequests: 42,
+    realRateLimitLimitRequests: 60,
+  });
+  assert.equal(reqLimitSummary.primaryText, 'Remaining: 42 / 60 req');
+  assert.equal(reqLimitSummary.tone, 'emerald');
+
+  const geminiNoHeaderSummary = formatProviderQuotaSummary({
+    providerId: 'gemini',
+    providerLabel: 'Gemini',
+    usedTokens: 6768,
+  });
+  assert.equal(geminiNoHeaderSummary.primaryText, 'Remaining: Check AI Studio');
+  assert.ok(!geminiNoHeaderSummary.primaryText.includes('500K'));
+  assert.ok(!geminiNoHeaderSummary.primaryText.includes('50M'));
+});
+
+test('chatUrlRouter parses #/new-chat, #/chat/:id, ?chat=:id, /c/:id and builds clean shareable sub-links', () => {
+  assert.equal(sanitizeChatIdParam('chat-1700000000-abc12'), 'chat-1700000000-abc12');
+  assert.equal(sanitizeChatIdParam('bad/id?foo=1'), null);
+
+  assert.deepEqual(
+    parseChatRouteFromLocation({ pathname: '/', search: '', hash: '' }),
+    { kind: 'new-chat' }
+  );
+  assert.deepEqual(
+    parseChatRouteFromLocation({ pathname: '/', search: '', hash: '#/new-chat' }),
+    { kind: 'new-chat' }
+  );
+  assert.deepEqual(
+    parseChatRouteFromLocation({ pathname: '/', search: '', hash: '#/chat/chat-123_abc' }),
+    { kind: 'chat', chatId: 'chat-123_abc' }
+  );
+  assert.deepEqual(
+    parseChatRouteFromLocation({ pathname: '/Nou-AI/', search: '?chat=chat-999', hash: '' }),
+    { kind: 'chat', chatId: 'chat-999' }
+  );
+  assert.deepEqual(
+    parseChatRouteFromLocation({ pathname: '/Nou-AI/c/chat-777', search: '', hash: '' }),
+    { kind: 'chat', chatId: 'chat-777' }
+  );
+
+  assert.equal(buildChatRouteHash({ kind: 'new-chat' }), '#/new-chat');
+  assert.equal(buildChatRouteHash({ kind: 'chat', chatId: 'chat-42' }), '#/chat/chat-42');
+  assert.equal(
+    buildShareableChatUrl('chat-42', { origin: 'https://example.com', pathname: '/Nou-AI/' }),
+    'https://example.com/Nou-AI/#/chat/chat-42'
+  );
+});
+
 

@@ -25,6 +25,7 @@ import {
   HardDrive,
   Image as ImageIcon,
   KeyRound,
+  Link2,
   Loader2,
   Lock,
   Mail,
@@ -67,6 +68,7 @@ import {
 import {
   generateWorkspaceImage,
   generateWorkspaceVideo,
+  refreshFreeProviderBalances,
   streamWithAutoFailover,
 } from '../services/llmRouter';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
@@ -79,11 +81,8 @@ import type {
   ThinkingLevelOption,
   ToolModeId,
 } from '../types';
-import {
-  calculateTokenBudget,
-  estimateTokens,
-  formatCompactTokens,
-} from '../utils/contextGuard';
+import { buildShareableChatUrl } from '../utils/chatUrlRouter';
+import { estimateTokens, formatCompactTokens } from '../utils/contextGuard';
 import { formatBytes, parseUploadedFile } from '../utils/fileParser';
 import {
   buildQuizPromptInstruction,
@@ -92,6 +91,11 @@ import {
   parseQuizFromContent,
   stripQuizJsonBlock,
 } from '../utils/quizParser';
+import {
+  classifyQuotaError,
+  formatProviderQuotaSummary,
+  hasRealNumericQuota,
+} from '../utils/quotaDisplay';
 import { buildGlobalTrainingPromptBlock } from '../utils/crossChatMemory';
 import {
   getProviderChoiceValue,
@@ -153,8 +157,21 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const driveFolders = useWorkspaceStore((s) => s.driveFolders);
   const integrations = useWorkspaceStore((s) => s.integrations);
   const customInstructions = useWorkspaceStore((s) => s.customInstructions);
-  const workspaceTokenAllowance = useWorkspaceStore((s) => s.workspaceTokenAllowance);
   const workspaceTokensUsed = useWorkspaceStore((s) => s.workspaceTokensUsed);
+  const workspaceQuotaStatus = useWorkspaceStore((s) => s.workspaceQuotaStatus);
+  const workspaceQuotaMessage = useWorkspaceStore((s) => s.workspaceQuotaMessage);
+  const workspaceRateLimitRemainingTokens = useWorkspaceStore(
+    (s) => s.workspaceRateLimitRemainingTokens
+  );
+  const workspaceRateLimitLimitTokens = useWorkspaceStore(
+    (s) => s.workspaceRateLimitLimitTokens
+  );
+  const workspaceRateLimitRemainingRequests = useWorkspaceStore(
+    (s) => s.workspaceRateLimitRemainingRequests
+  );
+  const workspaceRateLimitLimitRequests = useWorkspaceStore(
+    (s) => s.workspaceRateLimitLimitRequests
+  );
 
   const setSidebarOpen = useWorkspaceStore((s) => s.setSidebarOpen);
   const setActiveArtifactId = useWorkspaceStore((s) => s.setActiveArtifactId);
@@ -178,6 +195,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const setDriveSyncStatus = useWorkspaceStore((s) => s.setDriveSyncStatus);
   const setIsStreaming = useWorkspaceStore((s) => s.setIsStreaming);
   const recordProviderTokenUsage = useWorkspaceStore((s) => s.recordProviderTokenUsage);
+  const updateProviderQuotaStatus = useWorkspaceStore((s) => s.updateProviderQuotaStatus);
   const learnInstructionsFromChat = useWorkspaceStore((s) => s.learnInstructionsFromChat);
   const deleteCustomInstruction = useWorkspaceStore((s) => s.deleteCustomInstruction);
   const adoptWorkingModel = useWorkspaceStore((s) => s.adoptWorkingModel);
@@ -213,8 +231,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
 
-  // Gemini-style '+' menu, Tools menu, Generation Params & Command Palette state
+  // Gemini-style '+' menu, Tools menu, Generation Params & Composer Menus state
   const [activePopover, setActivePopover] = useState<'attach' | 'tools' | 'params' | null>(null);
+  const [openComposerMenu, setOpenComposerMenu] = useState<'thinking' | 'provider' | null>(null);
+  const [copiedChatLink, setCopiedChatLink] = useState(false);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [commandQuery, setCommandQuery] = useState('');
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
@@ -329,16 +349,19 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     const handleClickOutside = (e: MouseEvent) => {
       if (composerRef.current && !composerRef.current.contains(e.target as Node)) {
         setActivePopover(null);
+        setOpenComposerMenu(null);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setActivePopover(null);
+        setOpenComposerMenu(null);
         setIsCommandPaletteOpen(false);
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setActivePopover(null);
+        setOpenComposerMenu(null);
         setIsCommandPaletteOpen((v) => !v);
         setCommandQuery('');
       }
@@ -355,87 +378,196 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const hasAnyConfiguredKey =
     serverOwnerAuthorized || Object.keys(storedKeys).length > 0 || customList.length > 0;
 
-  // Compute Tokens Used & Remaining for the currently targeted provider
-  const tokenBudgetSummary = useMemo(() => {
+  // Auto-refresh free balance endpoints (OpenRouter / DeepSeek) once decrypted keys load
+  const lastBalanceRefreshSigRef = useRef<string>('');
+  useEffect(() => {
+    const sig = [
+      decryptedKeys.openrouter ? `or:${decryptedKeys.openrouter.slice(-4)}` : '',
+      decryptedKeys.deepseek ? `ds:${decryptedKeys.deepseek.slice(-4)}` : '',
+      ...customList
+        .filter(
+          (ep) =>
+            decryptedCustomKeys[ep.id] &&
+            (ep.resolvedBaseUrl.includes('openrouter.ai') ||
+              ep.resolvedBaseUrl.includes('deepseek.com'))
+        )
+        .map((ep) => `${ep.id}:${decryptedCustomKeys[ep.id].slice(-4)}`),
+    ]
+      .filter(Boolean)
+      .join('|');
+    if (!sig || sig === lastBalanceRefreshSigRef.current) return;
+    lastBalanceRefreshSigRef.current = sig;
+    void refreshFreeProviderBalances({
+      decryptedKeys,
+      customEndpoints: customList,
+      decryptedCustomKeys,
+      onUpdate: (providerOrCustomId, update) => {
+        updateProviderQuotaStatus(providerOrCustomId, update);
+      },
+    });
+  }, [decryptedKeys, decryptedCustomKeys, customList, updateProviderQuotaStatus]);
+
+  // Compute Real Provider Credits / Live Rate-Limit Status (never fabricated numbers)
+  const quotaHeaderSummary = useMemo(() => {
     if (!hasAnyConfiguredKey) {
       return {
         providerLabel: 'No Key Configured',
         usedTokens: 0,
-        allowanceTokens: 0,
-        remainingTokens: 0,
-        percentUsed: 0,
+        summary: null,
       };
     }
+
+    const buildForBuiltIn = (pid: ProviderId) => {
+      if (pid === 'gemini-server' && serverOwnerAuthorized) {
+        return {
+          providerLabel: 'Owner Gemini',
+          usedTokens: workspaceTokensUsed,
+          summary: formatProviderQuotaSummary({
+            providerId: 'gemini-server',
+            providerLabel: 'Owner Gemini',
+            usedTokens: workspaceTokensUsed,
+            quotaStatus: workspaceQuotaStatus,
+            quotaMessage: workspaceQuotaMessage,
+            realRateLimitRemainingTokens: workspaceRateLimitRemainingTokens,
+            realRateLimitLimitTokens: workspaceRateLimitLimitTokens,
+            realRateLimitRemainingRequests: workspaceRateLimitRemainingRequests,
+            realRateLimitLimitRequests: workspaceRateLimitLimitRequests,
+          }),
+        };
+      }
+      const entry = storedKeys[pid];
+      if (!entry) return null;
+      const used = entry.tokensUsed ?? 0;
+      const label = PROVIDERS[pid].shortName;
+      return {
+        providerLabel: label,
+        usedTokens: used,
+        summary: formatProviderQuotaSummary({
+          providerId: pid,
+          providerLabel: label,
+          usedTokens: used,
+          quotaStatus: entry.quotaStatus,
+          quotaMessage: entry.quotaMessage,
+          realCreditsUsd: entry.realCreditsUsd,
+          realRateLimitRemainingTokens: entry.realRateLimitRemainingTokens,
+          realRateLimitLimitTokens: entry.realRateLimitLimitTokens,
+          realRateLimitRemainingRequests: entry.realRateLimitRemainingRequests,
+          realRateLimitLimitRequests: entry.realRateLimitLimitRequests,
+        }),
+      };
+    };
+
+    const buildForCustom = (endpointId: string) => {
+      const ep = customEndpoints[endpointId];
+      if (!ep) return null;
+      const used = ep.tokensUsed ?? 0;
+      return {
+        providerLabel: ep.name,
+        usedTokens: used,
+        summary: formatProviderQuotaSummary({
+          providerId: ep.id,
+          providerLabel: ep.name,
+          usedTokens: used,
+          quotaStatus: ep.quotaStatus,
+          quotaMessage: ep.quotaMessage,
+          realCreditsUsd: ep.realCreditsUsd,
+          realRateLimitRemainingTokens: ep.realRateLimitRemainingTokens,
+          realRateLimitLimitTokens: ep.realRateLimitLimitTokens,
+          realRateLimitRemainingRequests: ep.realRateLimitRemainingRequests,
+          realRateLimitLimitRequests: ep.realRateLimitLimitRequests,
+        }),
+      };
+    };
 
     const parsedSelection = parseSelectionMode(activeChat.selectedMode);
 
     if (parsedSelection.kind === 'custom') {
-      const ep = customEndpoints[parsedSelection.endpointId];
-      if (ep) {
-        return {
-          providerLabel: ep.name,
-          ...calculateTokenBudget(ep.tokensUsed ?? 0, ep.tokenAllowance ?? 500_000),
-        };
-      }
+      const res = buildForCustom(parsedSelection.endpointId);
+      if (res) return res;
     }
 
-    let targetProvider: ProviderId | null = null;
     if (parsedSelection.kind === 'builtin') {
-      const pid = parsedSelection.providerId;
-      if (pid === 'gemini-server' ? serverOwnerAuthorized : Boolean(storedKeys[pid])) {
-        targetProvider = pid;
+      const res = buildForBuiltIn(parsedSelection.providerId);
+      if (res) return res;
+    }
+
+    // In Auto mode: first prefer whichever configured provider responded most recently in this chat,
+    // or any configured provider with real numeric credits / rate-limit telemetry.
+    const lastAssistant = [...activeChat.messages]
+      .reverse()
+      .find((m) => m.role === 'assistant' && !m.isError && m.providerUsed);
+    if (lastAssistant?.providerUsed) {
+      const lastPid = lastAssistant.providerUsed;
+      if (customEndpoints[lastPid]) {
+        const res = buildForCustom(lastPid);
+        if (res) return res;
+      }
+      if (
+        (lastPid === 'gemini-server' && serverOwnerAuthorized) ||
+        storedKeys[lastPid as ProviderId]
+      ) {
+        const res = buildForBuiltIn(lastPid as ProviderId);
+        if (res) return res;
       }
     }
-    if (!targetProvider) {
-      targetProvider =
-        priorityOrder.find((p) =>
-          p === 'gemini-server' ? serverOwnerAuthorized : Boolean(storedKeys[p])
-        ) ?? null;
+
+    // Next prefer any provider that actually exposes real numeric remaining balance/limits
+    const numericBuiltIn = priorityOrder.find((p) => {
+      if (p === 'gemini-server') {
+        return (
+          serverOwnerAuthorized &&
+          hasRealNumericQuota({
+            realRateLimitRemainingTokens: workspaceRateLimitRemainingTokens,
+            realRateLimitRemainingRequests: workspaceRateLimitRemainingRequests,
+          })
+        );
+      }
+      return Boolean(storedKeys[p] && hasRealNumericQuota(storedKeys[p]));
+    });
+    if (numericBuiltIn) {
+      const res = buildForBuiltIn(numericBuiltIn);
+      if (res) return res;
+    }
+    const numericCustom = customList.find((ep) => hasRealNumericQuota(ep));
+    if (numericCustom) {
+      const res = buildForCustom(numericCustom.id);
+      if (res) return res;
     }
 
-    if (!targetProvider && customList.length > 0) {
-      const firstEp = customList[0];
-      return {
-        providerLabel: firstEp.name,
-        ...calculateTokenBudget(firstEp.tokensUsed ?? 0, firstEp.tokenAllowance ?? 500_000),
-      };
+    const firstBuiltIn = priorityOrder.find((p) =>
+      p === 'gemini-server' ? serverOwnerAuthorized : Boolean(storedKeys[p])
+    );
+    if (firstBuiltIn) {
+      const res = buildForBuiltIn(firstBuiltIn);
+      if (res) return res;
     }
 
-    if (targetProvider === 'gemini-server' && serverOwnerAuthorized) {
-      return {
-        providerLabel: 'Owner Gemini',
-        ...calculateTokenBudget(workspaceTokensUsed, workspaceTokenAllowance),
-      };
-    }
-
-    if (targetProvider && storedKeys[targetProvider]) {
-      const entry = storedKeys[targetProvider]!;
-      const allowance =
-        entry.tokenAllowance ?? PROVIDERS[targetProvider].defaultTokenAllowance;
-      const used = entry.tokensUsed ?? 0;
-      return {
-        providerLabel: PROVIDERS[targetProvider].shortName,
-        ...calculateTokenBudget(used, allowance),
-      };
+    if (customList.length > 0) {
+      const res = buildForCustom(customList[0].id);
+      if (res) return res;
     }
 
     return {
       providerLabel: 'No Key Configured',
       usedTokens: 0,
-      allowanceTokens: 0,
-      remainingTokens: 0,
-      percentUsed: 0,
+      summary: null,
     };
   }, [
     hasAnyConfiguredKey,
     activeChat.selectedMode,
+    activeChat.messages,
     priorityOrder,
     storedKeys,
     customEndpoints,
     customList,
     serverOwnerAuthorized,
-    workspaceTokenAllowance,
     workspaceTokensUsed,
+    workspaceQuotaStatus,
+    workspaceQuotaMessage,
+    workspaceRateLimitRemainingTokens,
+    workspaceRateLimitLimitTokens,
+    workspaceRateLimitRemainingRequests,
+    workspaceRateLimitLimitRequests,
   ]);
 
   const availableModelChoices = useMemo(() => {
@@ -864,6 +996,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             thinkingLevel: 'low',
             enableSearch: false,
             signal: controller.signal,
+            onProviderQuotaUpdate: (providerOrCustomId, update) => {
+              updateProviderQuotaStatus(providerOrCustomId, update);
+            },
             onToken: () => {},
           });
 
@@ -918,6 +1053,21 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           }));
         } else {
           const message = err instanceof Error ? err.message : 'Image generation failed.';
+          const quotaErr = classifyQuotaError(0, message);
+          const lockedSel = parseSelectionMode(activeChat.selectedMode);
+          if (quotaErr.status !== 'unknown') {
+            if (lockedSel.kind === 'builtin') {
+              updateProviderQuotaStatus(lockedSel.providerId, {
+                quotaStatus: quotaErr.status,
+                quotaMessage: quotaErr.summary,
+              });
+            } else if (lockedSel.kind === 'custom') {
+              updateProviderQuotaStatus(lockedSel.endpointId, {
+                quotaStatus: quotaErr.status,
+                quotaMessage: quotaErr.summary,
+              });
+            }
+          }
           updateMessageContent(activeChat.id, assistantId, (prev) => ({
             ...prev,
             content: `Image generation failed: ${message}`,
@@ -1083,6 +1233,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         },
         onModelAdopted: (providerId, newModel) => {
           adoptWorkingModel(providerId, newModel);
+        },
+        onProviderQuotaUpdate: (providerOrCustomId, update) => {
+          updateProviderQuotaStatus(providerOrCustomId, update);
         },
         onToken: (chunk, activeProvider, activeModel) => {
           accumulated += chunk;
@@ -1292,6 +1445,17 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     }
   };
 
+  const handleCopyChatLink = async () => {
+    try {
+      const shareUrl = buildShareableChatUrl(activeChat.id);
+      await navigator.clipboard.writeText(shareUrl);
+      setCopiedChatLink(true);
+      setTimeout(() => setCopiedChatLink(false), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
   const handleOpenArtifactByCode = (code: string) => {
     const normalized = code.trim();
     const match = chatArtifacts.find((art) =>
@@ -1421,7 +1585,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 className="hidden sm:block min-w-0 max-w-[145px] shrink rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2 py-1 text-xs font-medium text-zinc-700 dark:text-zinc-200"
               >
                 {SYSTEM_PROMPT_PRESETS.map((preset) => (
-                  <option key={preset.id} value={preset.id}>
+                  <option
+                    key={preset.id}
+                    value={preset.id}
+                    className="bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100"
+                  >
                     {preset.name}
                   </option>
                 ))}
@@ -1445,34 +1613,56 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 </button>
               )}
 
-              {/* Tokens Used & Tokens Remaining */}
+              {/* Real Provider Credits / Live Quota Status */}
               <button
                 type="button"
+                id="header-quota-pill"
                 onClick={() => setApiKeyModalOpen(true)}
-                title={`${tokenBudgetSummary.providerLabel} · Click to manage API keys and token allowances`}
+                title={
+                  quotaHeaderSummary.summary?.tooltip ||
+                  `${quotaHeaderSummary.providerLabel} · Click to manage API keys and live quota`
+                }
                 className="inline-flex items-center gap-1.5 sm:gap-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2 sm:px-2.5 py-1 text-[11px] sm:text-xs text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 tabular-nums whitespace-nowrap shrink-0 transition-colors"
               >
-                {hasAnyConfiguredKey ? (
+                {hasAnyConfiguredKey && quotaHeaderSummary.summary ? (
                   <>
                     <span className="hidden sm:inline">
                       Used:{' '}
                       <strong className="font-semibold text-zinc-900 dark:text-zinc-100">
-                        {formatCompactTokens(tokenBudgetSummary.usedTokens)}
+                        {formatCompactTokens(quotaHeaderSummary.usedTokens)}
                       </strong>
                     </span>
                     <span className="hidden sm:inline text-zinc-400" aria-hidden="true">
                       ·
                     </span>
                     <span className="sm:hidden">
-                      <strong className="font-semibold text-emerald-700 dark:text-emerald-400">
-                        {formatCompactTokens(tokenBudgetSummary.remainingTokens)}
-                      </strong>{' '}
-                      left
+                      <strong
+                        className={`font-semibold ${
+                          quotaHeaderSummary.summary.tone === 'rose'
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : quotaHeaderSummary.summary.tone === 'amber'
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : quotaHeaderSummary.summary.tone === 'emerald'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-zinc-700 dark:text-zinc-200'
+                        }`}
+                      >
+                        {quotaHeaderSummary.summary.mobileText}
+                      </strong>
                     </span>
                     <span className="hidden sm:inline">
-                      Remaining:{' '}
-                      <strong className="font-semibold text-emerald-700 dark:text-emerald-400">
-                        {formatCompactTokens(tokenBudgetSummary.remainingTokens)}
+                      <strong
+                        className={`font-semibold ${
+                          quotaHeaderSummary.summary.tone === 'rose'
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : quotaHeaderSummary.summary.tone === 'amber'
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : quotaHeaderSummary.summary.tone === 'emerald'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-zinc-700 dark:text-zinc-200'
+                        }`}
+                      >
+                        {quotaHeaderSummary.summary.primaryText}
                       </strong>
                     </span>
                   </>
@@ -1496,24 +1686,44 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               </button>
 
               {activeChat.messages.length > 0 && (
-                <button
-                  type="button"
-                  disabled={isExportingZip}
-                  onClick={() => void handleExportZipBundle()}
-                  aria-label="Export full chat PDF and organized artifacts as ZIP"
-                  title="Download Full Chat PDF + Organized Subfolders (.zip)"
-                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 sm:px-2.5 py-1 text-[11px] sm:text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 whitespace-nowrap shrink-0"
-                >
-                  {isExportingZip ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Archive className="h-3.5 w-3.5" />
-                  )}
-                  <span className="hidden sm:inline">
-                    {isExportingZip ? 'Exporting...' : 'ZIP'}
-                  </span>
-                  <span className="sm:hidden">ZIP</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    id="copy-chat-link-btn"
+                    onClick={() => void handleCopyChatLink()}
+                    aria-label="Copy direct chat sub-link"
+                    title={`Copy direct link to this conversation (${buildShareableChatUrl(activeChat.id)})`}
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-1 text-[11px] sm:text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 whitespace-nowrap shrink-0"
+                  >
+                    {copiedChatLink ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <Link2 className="h-3.5 w-3.5" />
+                    )}
+                    <span className="hidden md:inline">
+                      {copiedChatLink ? 'Link Copied' : 'Link'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isExportingZip}
+                    onClick={() => void handleExportZipBundle()}
+                    aria-label="Export full chat PDF and organized artifacts as ZIP"
+                    title="Download Full Chat PDF + Organized Subfolders (.zip)"
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 sm:px-2.5 py-1 text-[11px] sm:text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    {isExportingZip ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Archive className="h-3.5 w-3.5" />
+                    )}
+                    <span className="hidden sm:inline">
+                      {isExportingZip ? 'Exporting...' : 'ZIP'}
+                    </span>
+                    <span className="sm:hidden">ZIP</span>
+                  </button>
+                </>
               )}
 
               {chatArtifacts.length > 0 && !activeArtifact && (
@@ -2432,11 +2642,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       }
                       className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-800 dark:text-zinc-200"
                     >
-                      <option value={1024}>1,024 tokens (Concise)</option>
-                      <option value={2048}>2,048 tokens (Standard)</option>
-                      <option value={4096}>4,096 tokens (Balanced)</option>
-                      <option value={8192}>8,192 tokens (Long App/Doc)</option>
-                      <option value={16384}>16,384 tokens (Extended Codebase)</option>
+                      <option value={1024} className="bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100">1,024 tokens (Concise)</option>
+                      <option value={2048} className="bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100">2,048 tokens (Standard)</option>
+                      <option value={4096} className="bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100">4,096 tokens (Balanced)</option>
+                      <option value={8192} className="bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100">8,192 tokens (Long App/Doc)</option>
+                      <option value={16384} className="bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100">16,384 tokens (Extended Codebase)</option>
                     </select>
                   </div>
 
@@ -2517,9 +2727,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
-                      onClick={() =>
-                        setActivePopover((prev) => (prev === 'attach' ? null : 'attach'))
-                      }
+                      onClick={() => {
+                        setOpenComposerMenu(null);
+                        setActivePopover((prev) => (prev === 'attach' ? null : 'attach'));
+                      }}
                       disabled={isParsingFiles}
                       aria-label="Add attachment or connected source"
                       aria-expanded={activePopover === 'attach'}
@@ -2539,9 +2750,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
                     <button
                       type="button"
-                      onClick={() =>
-                        setActivePopover((prev) => (prev === 'tools' ? null : 'tools'))
-                      }
+                      onClick={() => {
+                        setOpenComposerMenu(null);
+                        setActivePopover((prev) => (prev === 'tools' ? null : 'tools'));
+                      }}
                       aria-label="Select AI creation tool"
                       aria-expanded={activePopover === 'tools'}
                       className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
@@ -2559,9 +2771,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
                     <button
                       type="button"
-                      onClick={() =>
-                        setActivePopover((prev) => (prev === 'params' ? null : 'params'))
-                      }
+                      onClick={() => {
+                        setOpenComposerMenu(null);
+                        setActivePopover((prev) => (prev === 'params' ? null : 'params'));
+                      }}
                       aria-label="Model parameters and system instructions"
                       aria-expanded={activePopover === 'params'}
                       title="Temperature, max tokens & system instructions"
@@ -2590,47 +2803,144 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   </div>
 
                   <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 w-full sm:w-auto sm:flex-1 justify-end">
-                    {/* Thinking Level Dropdown directly on Input Bar */}
-                    <div className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 pl-2 pr-1 h-8 shrink-0">
-                      <Brain className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
-                      <label htmlFor="thinking-level-select" className="sr-only">
-                        Model thinking level
-                      </label>
-                      <select
+                    {/* Upward-opening Dark-Mode Readable Thinking Level Combobox */}
+                    <div className="relative shrink-0">
+                      <button
                         id="thinking-level-select"
+                        type="button"
+                        role="combobox"
                         aria-label="Model thinking level"
-                        value={activeChat.thinkingLevel || 'low'}
-                        onChange={(e) =>
-                          updateChatThinkingLevel(
-                            activeChat.id,
-                            e.target.value as ThinkingLevelOption
-                          )
-                        }
-                        className="bg-transparent pr-1 text-xs font-medium text-zinc-800 dark:text-zinc-200 focus:outline-none max-w-[92px] sm:max-w-none"
+                        aria-expanded={openComposerMenu === 'thinking'}
+                        aria-controls="thinking-level-listbox"
+                        aria-haspopup="listbox"
+                        onClick={() => {
+                          setActivePopover(null);
+                          setOpenComposerMenu((prev) =>
+                            prev === 'thinking' ? null : 'thinking'
+                          );
+                        }}
+                        className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                          openComposerMenu === 'thinking'
+                            ? 'border-blue-600 bg-blue-50/70 dark:bg-blue-950/40 text-zinc-900 dark:text-zinc-100'
+                            : 'border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-zinc-800 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                        }`}
                       >
-                        <option value="low">Low</option>
-                        <option value="medium">Medium</option>
-                        <option value="high">High</option>
-                        <option value="astra">Astra Mode</option>
-                      </select>
+                        <Brain className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                        <span>
+                          {activeChat.thinkingLevel === 'astra'
+                            ? 'Astra Mode'
+                            : activeChat.thinkingLevel === 'high'
+                            ? 'High'
+                            : activeChat.thinkingLevel === 'medium'
+                            ? 'Medium'
+                            : 'Low'}
+                        </span>
+                        <ChevronDown className="h-3 w-3 opacity-70" />
+                      </button>
+
+                      {openComposerMenu === 'thinking' && (
+                        <div
+                          id="thinking-level-listbox"
+                          role="listbox"
+                          aria-label="Model thinking level"
+                          className="absolute bottom-full right-0 z-30 mb-2 w-44 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#18181c] p-1.5 shadow-xl space-y-0.5 text-zinc-900 dark:text-zinc-100"
+                        >
+                          {(
+                            [
+                              { value: 'low', label: 'Low' },
+                              { value: 'medium', label: 'Medium' },
+                              { value: 'high', label: 'High' },
+                              { value: 'astra', label: 'Astra Mode' },
+                            ] as Array<{ value: ThinkingLevelOption; label: string }>
+                          ).map((opt) => {
+                            const isSelected = (activeChat.thinkingLevel || 'low') === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                role="option"
+                                aria-selected={isSelected}
+                                onClick={() => {
+                                  updateChatThinkingLevel(activeChat.id, opt.value);
+                                  setOpenComposerMenu(null);
+                                }}
+                                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                                  isSelected
+                                    ? 'bg-blue-600 text-white font-medium'
+                                    : 'text-zinc-800 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                                }`}
+                              >
+                                <span>{opt.label}</span>
+                                {isSelected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
 
-                    {/* Provider Selector directly on the Input Bar */}
-                    <label htmlFor="model-mode-select" className="sr-only">
-                      Provider or Auto-Fallback Selector
-                    </label>
-                    <select
-                      id="model-mode-select"
-                      value={resolvedSelectValue}
-                      onChange={(e) => updateChatMode(activeChat.id, e.target.value)}
-                      className="h-8 min-w-0 flex-1 sm:flex-initial sm:max-w-[210px] rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-2 sm:px-2.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                    >
-                      {availableModelChoices.map((choice) => (
-                        <option key={choice.value} value={choice.value}>
-                          {choice.label}
-                        </option>
-                      ))}
-                    </select>
+                    {/* Upward-opening Dark-Mode Readable Provider / Smart Fallback Combobox */}
+                    <div className="relative min-w-0 flex-1 sm:flex-initial">
+                      <button
+                        id="model-mode-select"
+                        type="button"
+                        role="combobox"
+                        aria-label="Provider or Auto-Fallback Selector"
+                        aria-expanded={openComposerMenu === 'provider'}
+                        aria-controls="model-mode-listbox"
+                        aria-haspopup="listbox"
+                        onClick={() => {
+                          setActivePopover(null);
+                          setOpenComposerMenu((prev) =>
+                            prev === 'provider' ? null : 'provider'
+                          );
+                        }}
+                        className={`flex h-8 w-full sm:w-auto sm:max-w-[220px] items-center justify-between gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                          openComposerMenu === 'provider'
+                            ? 'border-blue-600 bg-blue-50/70 dark:bg-blue-950/40 text-zinc-900 dark:text-zinc-100'
+                            : 'border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-zinc-800 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                        }`}
+                      >
+                        <span className="truncate">
+                          {availableModelChoices.find((c) => c.value === resolvedSelectValue)
+                            ?.label ?? 'Auto (Smart Fallback)'}
+                        </span>
+                        <ChevronDown className="h-3 w-3 opacity-70 shrink-0" />
+                      </button>
+
+                      {openComposerMenu === 'provider' && (
+                        <div
+                          id="model-mode-listbox"
+                          role="listbox"
+                          aria-label="Provider or Auto-Fallback Selector"
+                          className="absolute bottom-full right-0 z-30 mb-2 w-60 max-h-64 overflow-y-auto rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#18181c] p-1.5 shadow-xl space-y-0.5 text-zinc-900 dark:text-zinc-100"
+                        >
+                          {availableModelChoices.map((choice) => {
+                            const isSelected = resolvedSelectValue === choice.value;
+                            return (
+                              <button
+                                key={choice.value}
+                                type="button"
+                                role="option"
+                                aria-selected={isSelected}
+                                onClick={() => {
+                                  updateChatMode(activeChat.id, choice.value);
+                                  setOpenComposerMenu(null);
+                                }}
+                                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                                  isSelected
+                                    ? 'bg-blue-600 text-white font-medium'
+                                    : 'text-zinc-800 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                                }`}
+                              >
+                                <span className="truncate">{choice.label}</span>
+                                {isSelected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
 
                     {isStreaming ? (
                       <button
