@@ -6,6 +6,7 @@ import {
   doc,
   getDoc,
   getDocFromServer,
+  getDocs,
   getFirestore,
   onSnapshot,
   query,
@@ -29,6 +30,11 @@ import type {
   ThemePreference,
   ThinkingLevelOption,
 } from '../types';
+import {
+  stripUndefinedDeep,
+  truncateUtf8Safe,
+  type SyncedChatWithMeta,
+} from '../utils/chatSyncHelpers';
 
 export enum OperationType {
   CREATE = 'create',
@@ -131,22 +137,14 @@ function isVerifiedOwner(uid: string): boolean {
   );
 }
 
-function stripUndefinedDeep<T>(value: T): T {
-  if (Array.isArray(value)) {
-    return value
-      .filter((item) => item !== undefined)
-      .map((item) => stripUndefinedDeep(item)) as unknown as T;
-  }
-  if (value && typeof value === 'object' && !(value instanceof Date) && !(value instanceof Timestamp)) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v !== undefined) {
-        out[k] = stripUndefinedDeep(v);
-      }
-    }
-    return out as T;
-  }
-  return value;
+function isFirestorePermissionDeniedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  const msg = (err as { message?: unknown }).message;
+  return (
+    code === 'permission-denied' ||
+    (typeof msg === 'string' && msg.toLowerCase().includes('insufficient permissions'))
+  );
 }
 
 export interface SyncedWorkspaceKeyringData {
@@ -317,13 +315,13 @@ function sanitizeChatMessageForFirestore(msg: ChatMessage): ChatMessage {
 }
 
 function sanitizeChatForWrite(uid: string, chat: ChatSession) {
-  const safeTitle = (chat.title || 'New Conversation').trim().slice(0, 200) || 'New Conversation';
-  const safePreset = (chat.presetId || 'general').trim().slice(0, 64) || 'general';
-  const safeTool = (chat.toolMode || 'general').trim().slice(0, 64) || 'general';
+  const safeTitle = truncateUtf8Safe(chat.title || 'New Conversation', 180) || 'New Conversation';
+  const safePreset = truncateUtf8Safe(chat.presetId || 'general', 64) || 'general';
+  const safeTool = truncateUtf8Safe(chat.toolMode || 'general', 64) || 'general';
   const safeThinking: ThinkingLevelOption = VALID_THINKING.has(chat.thinkingLevel)
     ? chat.thinkingLevel
     : 'low';
-  const safeMode = (chat.selectedMode || 'auto').trim().slice(0, 128) || 'auto';
+  const safeMode = truncateUtf8Safe(chat.selectedMode || 'auto', 128) || 'auto';
   const safeMessages = (chat.messages || [])
     .slice(-250)
     .map(sanitizeChatMessageForFirestore);
@@ -386,28 +384,47 @@ export async function saveWorkspaceKeyringToFirestore(
   const ref = doc(db, 'users', uid, 'workspace', 'keyring');
   const sanitized = sanitizeKeyringForWrite(uid, input);
 
-  const mutableFields = stripUndefinedDeep({
-    priorityOrder: sanitized.priorityOrder,
-    storedKeys: sanitized.storedKeys,
-    customEndpoints: sanitized.customEndpoints,
-    selectedModelsByProvider: sanitized.selectedModelsByProvider,
-    customInstructions: sanitized.customInstructions,
-    autoLearnInstructions: sanitized.autoLearnInstructions,
-    pinProtected: sanitized.pinProtected,
-    themePreference: sanitized.themePreference,
-    ...(sanitized.integrationsMeta ? { integrationsMeta: sanitized.integrationsMeta } : {}),
-    ...(typeof sanitized.workspaceTokenAllowance === 'number'
-      ? { workspaceTokenAllowance: sanitized.workspaceTokenAllowance }
-      : {}),
-    clientUpdatedAt: sanitized.clientUpdatedAt,
+  const mutableFields = {
+    ...stripUndefinedDeep({
+      priorityOrder: sanitized.priorityOrder,
+      storedKeys: sanitized.storedKeys,
+      customEndpoints: sanitized.customEndpoints,
+      selectedModelsByProvider: sanitized.selectedModelsByProvider,
+      customInstructions: sanitized.customInstructions,
+      autoLearnInstructions: sanitized.autoLearnInstructions,
+      pinProtected: sanitized.pinProtected,
+      themePreference: sanitized.themePreference,
+      ...(sanitized.integrationsMeta ? { integrationsMeta: sanitized.integrationsMeta } : {}),
+      ...(typeof sanitized.workspaceTokenAllowance === 'number'
+        ? { workspaceTokenAllowance: sanitized.workspaceTokenAllowance }
+        : {}),
+      clientUpdatedAt: sanitized.clientUpdatedAt,
+    }),
     updatedAt: serverTimestamp(),
-  });
+  };
 
   return serializeDocWrite(`keyring:${uid}`, async () => {
     try {
-      if (knownKeyringUids.has(uid)) {
+      const updateOrRecreateLegacy = async () => {
         try {
           await updateDoc(ref, mutableFields);
+        } catch (err) {
+          if (isFirestorePermissionDeniedError(err)) {
+            await deleteDoc(ref);
+            await setDoc(ref, {
+              ...sanitized,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            return;
+          }
+          throw err;
+        }
+      };
+
+      if (knownKeyringUids.has(uid)) {
+        try {
+          await updateOrRecreateLegacy();
           return true;
         } catch (err) {
           if (!isFirestoreNotFoundError(err)) throw err;
@@ -417,7 +434,7 @@ export async function saveWorkspaceKeyringToFirestore(
       const existingSnap = await getDoc(ref);
       if (existingSnap.exists()) {
         knownKeyringUids.add(uid);
-        await updateDoc(ref, mutableFields);
+        await updateOrRecreateLegacy();
       } else {
         await setDoc(ref, {
           ...sanitized,
@@ -474,23 +491,42 @@ export async function saveChatToFirestore(uid: string, chat: ChatSession): Promi
 
   return serializeDocWrite(`chat:${cacheKey}`, async () => {
     const sanitized = sanitizeChatForWrite(uid, chat);
-    const mutableFields = stripUndefinedDeep({
-      title: sanitized.title,
-      pinned: sanitized.pinned,
-      presetId: sanitized.presetId,
-      toolMode: sanitized.toolMode,
-      thinkingLevel: sanitized.thinkingLevel,
-      selectedMode: sanitized.selectedMode,
-      ...(sanitized.generationParams ? { generationParams: sanitized.generationParams } : {}),
-      messages: sanitized.messages,
-      clientUpdatedAt: sanitized.clientUpdatedAt,
+    const mutableFields = {
+      ...stripUndefinedDeep({
+        title: sanitized.title,
+        pinned: sanitized.pinned,
+        presetId: sanitized.presetId,
+        toolMode: sanitized.toolMode,
+        thinkingLevel: sanitized.thinkingLevel,
+        selectedMode: sanitized.selectedMode,
+        ...(sanitized.generationParams ? { generationParams: sanitized.generationParams } : {}),
+        messages: sanitized.messages,
+        clientUpdatedAt: sanitized.clientUpdatedAt,
+      }),
       updatedAt: serverTimestamp(),
-    });
+    };
+
+    const updateOrRecreateLegacy = async () => {
+      try {
+        await updateDoc(ref, mutableFields);
+      } catch (err) {
+        if (isFirestorePermissionDeniedError(err)) {
+          await deleteDoc(ref);
+          await setDoc(ref, {
+            ...sanitized,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          return;
+        }
+        throw err;
+      }
+    };
 
     try {
       if (knownChatDocKeys.has(cacheKey)) {
         try {
-          await updateDoc(ref, mutableFields);
+          await updateOrRecreateLegacy();
           return true;
         } catch (err) {
           if (!isFirestoreNotFoundError(err)) throw err;
@@ -500,7 +536,7 @@ export async function saveChatToFirestore(uid: string, chat: ChatSession): Promi
       const existingSnap = await getDoc(ref);
       if (existingSnap.exists()) {
         knownChatDocKeys.add(cacheKey);
-        await updateDoc(ref, mutableFields);
+        await updateOrRecreateLegacy();
       } else {
         await setDoc(ref, {
           ...sanitized,
@@ -536,9 +572,63 @@ function toEpochMs(ts: unknown, fallback: number): number {
   return fallback;
 }
 
+function mapChatDocs(
+  uid: string,
+  docs: Array<{ id: string; data: () => Record<string, unknown> }>
+): SyncedChatWithMeta[] {
+  const list: SyncedChatWithMeta[] = [];
+  for (const d of docs) {
+    const raw = d.data();
+    const chatId = typeof raw.id === 'string' ? raw.id : d.id;
+    knownChatDocKeys.add(`${uid}:${chatId}`);
+    const clientUpdated =
+      typeof raw.clientUpdatedAt === 'number' ? raw.clientUpdatedAt : Date.now();
+    const serverUpdated = toEpochMs(raw.updatedAt, clientUpdated);
+    list.push({
+      id: chatId,
+      title: typeof raw.title === 'string' ? raw.title : 'New Conversation',
+      pinned: Boolean(raw.pinned),
+      presetId: typeof raw.presetId === 'string' ? raw.presetId : 'general',
+      toolMode: (typeof raw.toolMode === 'string' ? raw.toolMode : 'general') as ChatSession['toolMode'],
+      thinkingLevel: (
+        VALID_THINKING.has(raw.thinkingLevel as ThinkingLevelOption)
+          ? raw.thinkingLevel
+          : 'low'
+      ) as ThinkingLevelOption,
+      selectedMode: typeof raw.selectedMode === 'string' ? raw.selectedMode : 'auto',
+      generationParams: raw.generationParams as ChatSession['generationParams'],
+      messages: Array.isArray(raw.messages) ? (raw.messages as ChatMessage[]) : [],
+      draft: '',
+      createdAt: toEpochMs(raw.createdAt, clientUpdated),
+      updatedAt: Math.max(clientUpdated, serverUpdated),
+      clientUpdatedAt: clientUpdated,
+    });
+  }
+  list.sort((a, b) => b.updatedAt - a.updatedAt);
+  return list;
+}
+
+export async function loadUserChatsFromFirestore(uid: string): Promise<SyncedChatWithMeta[]> {
+  if (!db || !isVerifiedOwner(uid)) return [];
+  const path = `users/${uid}/chats`;
+  try {
+    const chatsQuery = query(collection(db, 'users', uid, 'chats'), where('ownerUid', '==', uid));
+    const snapshot = await getDocs(chatsQuery);
+    return mapChatDocs(
+      uid,
+      snapshot.docs.map((d) => ({
+        id: d.id,
+        data: () => d.data() as Record<string, unknown>,
+      }))
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
 export function subscribeUserChats(
   uid: string,
-  onChats: (chats: ChatSession[]) => void,
+  onChats: (chats: SyncedChatWithMeta[], meta: { fromCache: boolean }) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
   if (!db || !isVerifiedOwner(uid)) {
@@ -549,34 +639,14 @@ export function subscribeUserChats(
   return onSnapshot(
     chatsQuery,
     (snapshot) => {
-      const list: ChatSession[] = [];
-      for (const d of snapshot.docs) {
-        const raw = d.data() as Record<string, unknown>;
-        const chatId = typeof raw.id === 'string' ? raw.id : d.id;
-        knownChatDocKeys.add(`${uid}:${chatId}`);
-        const clientUpdated =
-          typeof raw.clientUpdatedAt === 'number' ? raw.clientUpdatedAt : Date.now();
-        list.push({
-          id: chatId,
-          title: typeof raw.title === 'string' ? raw.title : 'New Conversation',
-          pinned: Boolean(raw.pinned),
-          presetId: typeof raw.presetId === 'string' ? raw.presetId : 'general',
-          toolMode: (typeof raw.toolMode === 'string' ? raw.toolMode : 'general') as ChatSession['toolMode'],
-          thinkingLevel: (
-            VALID_THINKING.has(raw.thinkingLevel as ThinkingLevelOption)
-              ? raw.thinkingLevel
-              : 'low'
-          ) as ThinkingLevelOption,
-          selectedMode: typeof raw.selectedMode === 'string' ? raw.selectedMode : 'auto',
-          generationParams: raw.generationParams as ChatSession['generationParams'],
-          messages: Array.isArray(raw.messages) ? (raw.messages as ChatMessage[]) : [],
-          draft: '',
-          createdAt: toEpochMs(raw.createdAt, clientUpdated),
-          updatedAt: toEpochMs(raw.updatedAt, clientUpdated),
-        });
-      }
-      list.sort((a, b) => b.updatedAt - a.updatedAt);
-      onChats(list);
+      const list = mapChatDocs(
+        uid,
+        snapshot.docs.map((d) => ({
+          id: d.id,
+          data: () => d.data() as Record<string, unknown>,
+        }))
+      );
+      onChats(list, { fromCache: snapshot.metadata.fromCache });
     },
     (error) => {
       if (onError) {

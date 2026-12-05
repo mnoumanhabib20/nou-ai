@@ -32,10 +32,16 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
+const distIndexPath = path.resolve(__dirname, 'dist', 'index.html');
+const isDevProcess =
+  process.env.npm_lifecycle_event === 'dev' ||
+  process.env.NODE_ENV === 'development' ||
+  process.argv.some((arg) => arg.includes('--port'));
 const isProduction =
-  process.env.NODE_ENV === 'production' ||
-  Boolean(process.env.K_SERVICE) ||
-  process.env.npm_lifecycle_event === 'start';
+  !isDevProcess &&
+  (process.env.NODE_ENV === 'production' ||
+    process.env.npm_lifecycle_event === 'start' ||
+    (Boolean(process.env.K_SERVICE) && fs.existsSync(distIndexPath)));
 const WORKSPACE_OWNER_EMAIL = (
   process.env.OWNER_EMAIL || 'mnoumanhabib20@gmail.com'
 ).toLowerCase();

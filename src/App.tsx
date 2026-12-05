@@ -130,8 +130,8 @@ export default function App() {
     );
     const unsubChats = subscribeUserChats(
       user.uid,
-      (remoteChats) => {
-        applyRemoteFirestoreChats(remoteChats);
+      (remoteChats, meta) => {
+        applyRemoteFirestoreChats(remoteChats, { isAuthoritativeSnapshot: !meta.fromCache });
       },
       () => {
         // Real-time listener errors are handled gracefully without crashing UI

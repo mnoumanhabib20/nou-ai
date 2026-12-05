@@ -49,11 +49,17 @@ import {
 import type { QuotaTelemetry } from '../utils/quotaDisplay';
 import {
   deleteChatFromFirestore,
+  loadUserChatsFromFirestore,
   loadWorkspaceKeyringFromFirestore,
   saveChatToFirestore,
   saveWorkspaceKeyringToFirestore,
   type SyncedWorkspaceKeyringData,
 } from '../services/firestoreSyncService';
+import {
+  mergeSyncedChats,
+  normalizeChatRenameTitle,
+  type SyncedChatWithMeta,
+} from '../utils/chatSyncHelpers';
 
 const STORAGE_KEYS = {
   CHATS: 'nou_ai_chats_v1',
@@ -357,6 +363,7 @@ interface WorkspaceState {
 
   createNewChat: (presetId?: string, toolMode?: ToolModeId) => string;
   selectChat: (chatId: string) => void;
+  renameChat: (chatId: string, title: string) => void;
   deleteChat: (chatId: string) => void;
   togglePinChat: (chatId: string) => void;
   updateChatDraft: (chatId: string, draft: string) => void;
@@ -441,7 +448,10 @@ interface WorkspaceState {
   syncRouteFromHash: () => void;
   syncAccountKeyringToDrive: () => Promise<void>;
   applyRemoteFirestoreKeyring: (remote: SyncedWorkspaceKeyringData | null) => Promise<void>;
-  applyRemoteFirestoreChats: (remoteChats: ChatSession[]) => void;
+  applyRemoteFirestoreChats: (
+    remoteChats: SyncedChatWithMeta[],
+    options?: { isAuthoritativeSnapshot?: boolean }
+  ) => void;
   hydrateAccountFromCloud: (profile: UserProfile) => Promise<void>;
   hydrateAccountFromDrive: (
     accessToken: string,
@@ -533,6 +543,8 @@ function persistStateVault(state: WorkspaceState, touchTimestamp = true): void {
 }
 
 const firestoreChatSyncTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const knownCloudChatIds = new Set<string>();
+const inFlightCloudHydrations = new Map<string, Promise<void>>();
 
 function scheduleFirestoreChatSync(
   getState: () => WorkspaceState,
@@ -770,7 +782,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({ driveSyncStatus, driveError }),
 
   resetAuthToLanding: () => {
+    for (const timer of firestoreChatSyncTimers.values()) {
+      clearTimeout(timer);
+    }
+    firestoreChatSyncTimers.clear();
+    knownCloudChatIds.clear();
     safeWriteJson(STORAGE_KEYS.GUEST_MODE, false);
+    const freshGuestChat = createEmptyChat();
+    safeWriteJson(STORAGE_KEYS.CHATS, [freshGuestChat]);
+    safeWriteJson(STORAGE_KEYS.ACTIVE_CHAT_ID, freshGuestChat.id);
+    safeWriteJson(STORAGE_KEYS.ARTIFACTS, {});
     const updatedIntegrations = { ...get().integrations };
     for (const item of INTEGRATIONS_CATALOG) {
       if (item.category === 'google-workspace') {
@@ -793,6 +814,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       driveSyncStatus: 'disconnected',
       driveError: null,
       integrations: updatedIntegrations,
+      chats: [freshGuestChat],
+      activeChatId: freshGuestChat.id,
+      pendingRouteChatId: null,
+      artifacts: {},
+      activeArtifactId: null,
       decryptedKeys: {},
       decryptedCustomKeys: {},
     });
@@ -948,6 +974,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       clearTimeout(existingTimer);
       firestoreChatSyncTimers.delete(chatId);
     }
+    knownCloudChatIds.delete(chatId);
     const user = get().user;
     if (user && !user.isGuest) {
       void deleteChatFromFirestore(user.uid, chatId).catch(() => {});
@@ -965,6 +992,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     } else {
       syncBrowserChatHash({ kind: 'new-chat' });
     }
+  },
+
+  renameChat: (chatId, title) => {
+    let changed = false;
+    const chats = get().chats.map((c) => {
+      if (c.id !== chatId) return c;
+      const safeTitle = normalizeChatRenameTitle(c.title, title);
+      if (safeTitle === c.title) return c;
+      changed = true;
+      return { ...c, title: safeTitle, updatedAt: Date.now() };
+    });
+    if (!changed) return;
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    set({ chats });
+    scheduleFirestoreChatSync(get, chatId, true);
   },
 
   togglePinChat: (chatId) => {
@@ -2116,46 +2158,82 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
   },
 
-  applyRemoteFirestoreChats: (remoteChats) => {
-    const localChats = get().chats;
-    const mergedById = new Map<string, ChatSession>();
-    for (const c of localChats) {
-      mergedById.set(c.id, c);
+  applyRemoteFirestoreChats: (remoteChats, options) => {
+    const activeId = get().activeChatId;
+    const pendingId = get().pendingRouteChatId;
+    const { mergedList: rawMergedList, nextCloudIds } = mergeSyncedChats({
+      localChats: get().chats,
+      remoteChats,
+      previousCloudIds: knownCloudChatIds,
+      isAuthoritativeSnapshot: options?.isAuthoritativeSnapshot ?? false,
+      streamingChatId: get().isStreaming ? activeId : null,
+      activeChatId: activeId,
+      pendingRouteChatId: pendingId,
+    });
+
+    knownCloudChatIds.clear();
+    for (const id of nextCloudIds) {
+      knownCloudChatIds.add(id);
     }
-    for (const rc of remoteChats) {
-      const existing = mergedById.get(rc.id);
-      if (!existing) {
-        mergedById.set(rc.id, rc);
-      } else {
-        const useRemote =
-          (rc.updatedAt ?? 0) >= (existing.updatedAt ?? 0) ||
-          (rc.messages.length > existing.messages.length && existing.messages.length === 0);
-        if (useRemote) {
-          mergedById.set(rc.id, {
-            ...rc,
-            draft: existing.draft || rc.draft || '',
-          });
+
+    const mergedList = rawMergedList.length > 0 ? rawMergedList : [createEmptyChat()];
+
+    // Re-hydrate missing artifacts for synced remote messages so code/HTML/tables open on other devices
+    let nextArtifacts = get().artifacts;
+    let artifactsChanged = false;
+    for (const chat of mergedList) {
+      for (const msg of chat.messages) {
+        if (msg.role !== 'assistant' || !msg.content) continue;
+        const missingIds = (msg.artifactIds || []).filter((id) => !nextArtifacts[id]);
+        if (missingIds.length === 0 && (msg.artifactIds?.length ?? 0) > 0) continue;
+        if (msg.content.includes('```') || msg.content.includes('| ---')) {
+          const candidates = detectArtifactsFromContent(msg.content);
+          for (const cand of candidates) {
+            const artId = `art-${msg.id}-${cand.key}`;
+            if (!nextArtifacts[artId]) {
+              if (!artifactsChanged) {
+                nextArtifacts = { ...nextArtifacts };
+                artifactsChanged = true;
+              }
+              nextArtifacts[artId] = {
+                id: artId,
+                chatId: chat.id,
+                messageId: msg.id,
+                title: cand.title,
+                kind: cand.kind,
+                language: cand.language,
+                versions: [
+                  {
+                    version: 1,
+                    title: cand.title,
+                    kind: cand.kind,
+                    language: cand.language,
+                    content: cand.content,
+                    tableData: cand.tableData,
+                    createdAt: msg.createdAt || chat.updatedAt || Date.now(),
+                  },
+                ],
+                activeVersion: 1,
+              };
+            }
+          }
         }
       }
     }
 
-    const activeId = get().activeChatId;
-    const pendingId = get().pendingRouteChatId;
-    const mergedList = Array.from(mergedById.values()).sort((a, b) => {
-      if (a.id === activeId && a.messages.length === 0 && !pendingId) return -1;
-      if (b.id === activeId && b.messages.length === 0 && !pendingId) return 1;
-      return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
-    });
-
+    if (artifactsChanged) {
+      safeWriteJson(STORAGE_KEYS.ARTIFACTS, nextArtifacts);
+    }
     safeWriteJson(STORAGE_KEYS.CHATS, mergedList);
 
     if (pendingId) {
       const targetChat = mergedList.find((c) => c.id === pendingId);
       if (targetChat) {
-        const chatArts = Object.values(get().artifacts).filter((a) => a.chatId === targetChat.id);
+        const chatArts = Object.values(nextArtifacts).filter((a) => a.chatId === targetChat.id);
         safeWriteJson(STORAGE_KEYS.ACTIVE_CHAT_ID, targetChat.id);
         set({
           chats: mergedList,
+          artifacts: nextArtifacts,
           activeChatId: targetChat.id,
           pendingRouteChatId: null,
           activeArtifactId:
@@ -2166,121 +2244,158 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       }
     }
 
-    set({ chats: mergedList });
+    const activeStillExists = mergedList.some((c) => c.id === activeId);
+    const nextActiveId = activeStillExists ? activeId : mergedList[0].id;
+    if (!activeStillExists) {
+      safeWriteJson(STORAGE_KEYS.ACTIVE_CHAT_ID, nextActiveId);
+    }
+
+    set({
+      chats: mergedList,
+      ...(artifactsChanged ? { artifacts: nextArtifacts } : {}),
+      ...(activeStillExists ? {} : { activeChatId: nextActiveId, activeArtifactId: null }),
+    });
   },
 
   hydrateAccountFromCloud: async (profile) => {
     if (profile.isGuest) return;
-    set({ keyringSyncStatus: 'loading' });
-    try {
-      if (get().activeVaultNamespace !== profile.uid) {
-        await get().switchVaultNamespace(profile.uid);
-      }
-
-      const [firestoreRes, serverRes] = await Promise.allSettled([
-        loadWorkspaceKeyringFromFirestore(profile.uid),
-        loadAccountKeyringFromCloud<AccountKeyringPayload>(),
-      ]);
-
-      const firestoreRemote =
-        firestoreRes.status === 'fulfilled' ? firestoreRes.value : null;
-      const serverRemote =
-        serverRes.status === 'fulfilled' && serverRes.value.supported
-          ? serverRes.value.keyring
-          : null;
-      const serverUpdatedAt =
-        serverRes.status === 'fulfilled' ? serverRes.value.updatedAt ?? 0 : 0;
-
-      if (firestoreRemote) {
-        await get().applyRemoteFirestoreKeyring(firestoreRemote);
-      }
-
-      if (serverRemote) {
-        const localUpdatedAt = safeReadJson<number>(
-          vaultKey(profile.uid, 'updated_at'),
-          0
-        );
-        const remoteUpdatedAt = serverRemote.updatedAt ?? serverUpdatedAt ?? 0;
-        const remoteIsNewer = remoteUpdatedAt > localUpdatedAt || (!firestoreRemote && localUpdatedAt === 0);
-
-        const sanitized = sanitizeVaultPayload({
-          priorityOrder: serverRemote.priorityOrder?.length
-            ? serverRemote.priorityOrder
-            : get().priorityOrder,
-          storedKeys: remoteIsNewer
-            ? { ...get().storedKeys, ...(serverRemote.storedKeys || {}) }
-            : { ...(serverRemote.storedKeys || {}), ...get().storedKeys },
-          customEndpoints: remoteIsNewer
-            ? { ...get().customEndpoints, ...(serverRemote.customEndpoints || {}) }
-            : { ...(serverRemote.customEndpoints || {}), ...get().customEndpoints },
-          selectedModelsByProvider: {
-            ...(serverRemote.selectedModelsByProvider || {}),
-            ...get().selectedModelsByProvider,
-          },
-          pinProtected:
-            typeof serverRemote.pinProtected === 'boolean'
-              ? serverRemote.pinProtected
-              : get().pinProtected,
-          updatedAt: Math.max(localUpdatedAt, remoteUpdatedAt),
-        });
-
-        const mergedInstructions = mergeInstructionsById(
-          get().customInstructions,
-          serverRemote.customInstructions || []
-        );
-        safeWriteJson(STORAGE_KEYS.CUSTOM_INSTRUCTIONS, mergedInstructions);
-
-        const mergedAutoLearn =
-          typeof serverRemote.autoLearnInstructions === 'boolean'
-            ? serverRemote.autoLearnInstructions
-            : get().autoLearnInstructions;
-        safeWriteJson(STORAGE_KEYS.AUTO_LEARN_INSTRUCTIONS, mergedAutoLearn);
-
-        const pinProtected = Boolean(sanitized.pinProtected);
-        set({
-          activeVaultNamespace: profile.uid,
-          priorityOrder: sanitized.priorityOrder,
-          storedKeys: sanitized.storedKeys,
-          customEndpoints: sanitized.customEndpoints,
-          selectedModelsByProvider: sanitized.selectedModelsByProvider,
-          customInstructions: mergedInstructions,
-          autoLearnInstructions: mergedAutoLearn,
-          pinProtected,
-          vaultUnlocked: !pinProtected,
-          keyringSyncStatus: 'synced',
-        });
-        persistStateVault(get(), false);
-        safeWriteJson(
-          vaultKey(profile.uid, 'updated_at'),
-          Math.max(localUpdatedAt, remoteUpdatedAt)
-        );
-        await get().hydrateVaultWithoutPin();
-
-        // Backfill Firestore if it did not yet have the keyring
-        if (!firestoreRemote) {
-          await get().syncAccountKeyringToDrive();
-        }
-      } else if (!firestoreRemote) {
-        const hasLocalData =
-          Object.keys(get().storedKeys).length > 0 ||
-          Object.keys(get().customEndpoints).length > 0 ||
-          get().customInstructions.length > 0;
-        if (hasLocalData) {
-          await get().syncAccountKeyringToDrive();
-        } else {
-          set({ keyringSyncStatus: 'synced' });
-        }
-      }
-
-      // Push any existing local conversations with messages to Firestore so other devices receive them
-      for (const c of get().chats) {
-        if (c.messages.length > 0 || c.pinned) {
-          void saveChatToFirestore(profile.uid, c).catch(() => {});
-        }
-      }
-    } catch {
-      set({ keyringSyncStatus: 'error' });
+    const existingHydration = inFlightCloudHydrations.get(profile.uid);
+    if (existingHydration) {
+      return existingHydration;
     }
+
+    const task = (async () => {
+      set({ keyringSyncStatus: 'loading' });
+      try {
+        if (get().activeVaultNamespace !== profile.uid) {
+          await get().switchVaultNamespace(profile.uid);
+        }
+
+        const [firestoreRes, serverRes, remoteChatsRes] = await Promise.allSettled([
+          loadWorkspaceKeyringFromFirestore(profile.uid),
+          loadAccountKeyringFromCloud<AccountKeyringPayload>(),
+          loadUserChatsFromFirestore(profile.uid),
+        ]);
+
+        const firestoreRemote =
+          firestoreRes.status === 'fulfilled' ? firestoreRes.value : null;
+        const serverRemote =
+          serverRes.status === 'fulfilled' && serverRes.value.supported
+            ? serverRes.value.keyring
+            : null;
+        const serverUpdatedAt =
+          serverRes.status === 'fulfilled' ? serverRes.value.updatedAt ?? 0 : 0;
+        const remoteChats =
+          remoteChatsRes.status === 'fulfilled' ? remoteChatsRes.value : [];
+
+        if (remoteChatsRes.status === 'fulfilled') {
+          get().applyRemoteFirestoreChats(remoteChats, { isAuthoritativeSnapshot: true });
+        }
+
+        if (firestoreRemote) {
+          await get().applyRemoteFirestoreKeyring(firestoreRemote);
+        }
+
+        if (serverRemote) {
+          const localUpdatedAt = safeReadJson<number>(
+            vaultKey(profile.uid, 'updated_at'),
+            0
+          );
+          const remoteUpdatedAt = serverRemote.updatedAt ?? serverUpdatedAt ?? 0;
+          const remoteIsNewer = remoteUpdatedAt > localUpdatedAt || (!firestoreRemote && localUpdatedAt === 0);
+
+          const sanitized = sanitizeVaultPayload({
+            priorityOrder: serverRemote.priorityOrder?.length
+              ? serverRemote.priorityOrder
+              : get().priorityOrder,
+            storedKeys: remoteIsNewer
+              ? { ...get().storedKeys, ...(serverRemote.storedKeys || {}) }
+              : { ...(serverRemote.storedKeys || {}), ...get().storedKeys },
+            customEndpoints: remoteIsNewer
+              ? { ...get().customEndpoints, ...(serverRemote.customEndpoints || {}) }
+              : { ...(serverRemote.customEndpoints || {}), ...get().customEndpoints },
+            selectedModelsByProvider: {
+              ...(serverRemote.selectedModelsByProvider || {}),
+              ...get().selectedModelsByProvider,
+            },
+            pinProtected:
+              typeof serverRemote.pinProtected === 'boolean'
+                ? serverRemote.pinProtected
+                : get().pinProtected,
+            updatedAt: Math.max(localUpdatedAt, remoteUpdatedAt),
+          });
+
+          const mergedInstructions = mergeInstructionsById(
+            get().customInstructions,
+            serverRemote.customInstructions || []
+          );
+          safeWriteJson(STORAGE_KEYS.CUSTOM_INSTRUCTIONS, mergedInstructions);
+
+          const mergedAutoLearn =
+            typeof serverRemote.autoLearnInstructions === 'boolean'
+              ? serverRemote.autoLearnInstructions
+              : get().autoLearnInstructions;
+          safeWriteJson(STORAGE_KEYS.AUTO_LEARN_INSTRUCTIONS, mergedAutoLearn);
+
+          const pinProtected = Boolean(sanitized.pinProtected);
+          set({
+            activeVaultNamespace: profile.uid,
+            priorityOrder: sanitized.priorityOrder,
+            storedKeys: sanitized.storedKeys,
+            customEndpoints: sanitized.customEndpoints,
+            selectedModelsByProvider: sanitized.selectedModelsByProvider,
+            customInstructions: mergedInstructions,
+            autoLearnInstructions: mergedAutoLearn,
+            pinProtected,
+            vaultUnlocked: !pinProtected,
+            keyringSyncStatus: 'synced',
+          });
+          persistStateVault(get(), false);
+          safeWriteJson(
+            vaultKey(profile.uid, 'updated_at'),
+            Math.max(localUpdatedAt, remoteUpdatedAt)
+          );
+          await get().hydrateVaultWithoutPin();
+
+          if (!firestoreRemote) {
+            await get().syncAccountKeyringToDrive();
+          }
+        } else if (!firestoreRemote) {
+          const hasLocalData =
+            Object.keys(get().storedKeys).length > 0 ||
+            Object.keys(get().customEndpoints).length > 0 ||
+            get().customInstructions.length > 0;
+          if (hasLocalData) {
+            await get().syncAccountKeyringToDrive();
+          } else {
+            set({ keyringSyncStatus: 'synced' });
+          }
+        }
+
+        // Push local non-empty/pinned chats that are not yet synced or are newer locally
+        const remoteById = new Map(remoteChats.map((rc) => [rc.id, rc]));
+        for (const c of get().chats) {
+          if (c.messages.length === 0 && !c.pinned) continue;
+          const remoteMatch = remoteById.get(c.id);
+          const remoteStamp = remoteMatch
+            ? Math.max(remoteMatch.clientUpdatedAt ?? 0, remoteMatch.updatedAt ?? 0)
+            : -1;
+          if (!remoteMatch || (c.updatedAt ?? 0) > remoteStamp) {
+            void saveChatToFirestore(profile.uid, c).catch(() => {});
+          }
+        }
+      } catch {
+        set({ keyringSyncStatus: 'error' });
+      }
+    })();
+
+    inFlightCloudHydrations.set(profile.uid, task);
+    void task.finally(() => {
+      if (inFlightCloudHydrations.get(profile.uid) === task) {
+        inFlightCloudHydrations.delete(profile.uid);
+      }
+    });
+    return task;
   },
 
   hydrateAccountFromDrive: async (accessToken, folders, profile) => {

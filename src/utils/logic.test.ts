@@ -76,6 +76,12 @@ import {
   decryptKeyringPayload,
   encryptKeyringPayload,
 } from '../../server/keyringStore.ts';
+import {
+  mergeSyncedChats,
+  normalizeChatRenameTitle,
+  stripUndefinedDeep,
+  truncateUtf8Safe,
+} from './chatSyncHelpers.ts';
 import type { ArtifactVersion, ChatMessage, ChatSession, CustomInstructionItem } from '../types/index.ts';
 
 test('estimateTokens estimates ~4 chars per token', () => {
@@ -978,4 +984,76 @@ test('chatUrlRouter parses #/new-chat, #/chat/:id, ?chat=:id, /c/:id and builds 
   );
 });
 
+test('chatSyncHelpers preserve Firestore sentinel instances, bound UTF-8 titles, and merge cross-device chats', () => {
+  class FakeFieldValue {
+    readonly _methodName = 'serverTimestamp';
+  }
+  const sentinel = new FakeFieldValue();
+  const cleaned = stripUndefinedDeep({
+    title: 'Hello',
+    optional: undefined,
+    nested: { keep: 1, drop: undefined, arr: [1, undefined, { x: 'ok', y: undefined }] },
+    updatedAt: sentinel,
+  });
+
+  assert.equal(cleaned.updatedAt, sentinel);
+  assert.ok(cleaned.updatedAt instanceof FakeFieldValue);
+  assert.equal('optional' in cleaned, false);
+  assert.deepEqual(cleaned.nested, { keep: 1, arr: [1, { x: 'ok' }] });
+
+  const longEmojiTitle = '🚀'.repeat(120);
+  const bounded = truncateUtf8Safe(longEmojiTitle, 180);
+  assert.ok(new TextEncoder().encode(bounded).length <= 180);
+  assert.ok(bounded.length <= 180);
+
+  const mkChat = (id: string, updatedAt: number, msgCount: number): ChatSession => ({
+    id,
+    title: `Chat ${id}`,
+    createdAt: 1000,
+    updatedAt,
+    pinned: false,
+    presetId: 'general',
+    toolMode: 'general',
+    thinkingLevel: 'low',
+    selectedMode: 'auto',
+    messages: Array.from({ length: msgCount }, (_, i) => ({
+      id: `m-${i}`,
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: `msg ${i}`,
+      createdAt: updatedAt,
+    })),
+    draft: '',
+  });
+
+  // Device B merges remote chat updates, accepts new device A chats, keeps unsynced local chat,
+  // and drops a previously-synced chat deleted on Device A.
+  const localDeletedElsewhere = mkChat('chat-deleted', 1500, 1);
+  const localOlder = mkChat('chat-shared', 1200, 1);
+  const localBrandNew = mkChat('chat-local-unsynced', 2000, 1);
+  const remoteSharedUpdated = { ...mkChat('chat-shared', 3000, 2), clientUpdatedAt: 3000 };
+  const remoteFromDeviceA = { ...mkChat('chat-device-a', 2500, 2), clientUpdatedAt: 2500 };
+
+  const { mergedList, nextCloudIds } = mergeSyncedChats({
+    localChats: [localDeletedElsewhere, localOlder, localBrandNew],
+    remoteChats: [remoteSharedUpdated, remoteFromDeviceA],
+    previousCloudIds: new Set(['chat-deleted', 'chat-shared']),
+    isAuthoritativeSnapshot: true,
+    activeChatId: 'chat-local-unsynced',
+  });
+
+  assert.equal(mergedList.some((c) => c.id === 'chat-deleted'), false);
+  assert.equal(mergedList.some((c) => c.id === 'chat-local-unsynced'), true);
+  assert.equal(mergedList.find((c) => c.id === 'chat-shared')?.messages.length, 2);
+  assert.equal(mergedList.some((c) => c.id === 'chat-device-a'), true);
+  assert.deepEqual([...nextCloudIds].sort(), ['chat-device-a', 'chat-shared']);
+
+  assert.equal(normalizeChatRenameTitle('Existing Title', '   '), 'Existing Title');
+  assert.equal(
+    normalizeChatRenameTitle('Old', '  Project\n   Alpha   Notes  '),
+    'Project Alpha Notes'
+  );
+  assert.ok(
+    new TextEncoder().encode(normalizeChatRenameTitle('Old', '🚀'.repeat(100))).length <= 180
+  );
+});
 

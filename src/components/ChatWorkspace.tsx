@@ -258,7 +258,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       const desktop = window.innerWidth >= 1024;
       setIsDesktopViewport(desktop);
       if (!desktop) {
-        setSidebarOpen(false);
         const vv = window.visualViewport;
         if (vv && vv.height > 200 && vv.height < window.innerHeight - 50) {
           setMobileViewportHeight(Math.round(vv.height));
@@ -281,7 +280,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       window.visualViewport?.removeEventListener('resize', updateViewport);
       window.visualViewport?.removeEventListener('scroll', updateViewport);
     };
-  }, [setSidebarOpen]);
+  }, []);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -1345,11 +1344,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       {/* Left Collapsible Sidebar */}
       {sidebarOpen && (
         <>
-          <button
-            type="button"
-            aria-label="Close navigation sidebar"
-            onClick={() => setSidebarOpen(false)}
-            className="fixed inset-0 z-30 bg-black/40 lg:hidden"
+          <div
+            aria-hidden="true"
+            className="pointer-events-none fixed inset-0 z-30 bg-black/25 lg:hidden"
           />
           <div className="fixed inset-y-0 left-0 z-40 lg:static lg:z-auto">
             <Sidebar onGoogleSignIn={onGoogleSignIn} onSignOut={onSignOut} />
@@ -2599,7 +2596,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                           id="thinking-level-listbox"
                           role="listbox"
                           aria-label="Model thinking level"
-                          className="absolute bottom-full right-0 z-30 mb-2 w-44 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#18181c] p-1.5 shadow-xl space-y-0.5 text-zinc-900 dark:text-zinc-100"
+                          className="absolute bottom-full left-0 sm:left-auto sm:right-0 z-30 mb-2 w-44 max-w-[calc(100vw-2rem)] rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#18181c] p-1.5 shadow-xl space-y-0.5 text-zinc-900 dark:text-zinc-100"
                         >
                           {(
                             [
@@ -2669,7 +2666,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                           id="model-mode-listbox"
                           role="listbox"
                           aria-label="Provider or Auto-Fallback Selector"
-                          className="absolute bottom-full right-0 z-30 mb-2 w-60 max-h-64 overflow-y-auto rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#18181c] p-1.5 shadow-xl space-y-0.5 text-zinc-900 dark:text-zinc-100"
+                          className="absolute bottom-full right-0 z-30 mb-2 w-60 max-w-[calc(100vw-2rem)] max-h-64 overflow-y-auto rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#18181c] p-1.5 shadow-xl space-y-0.5 text-zinc-900 dark:text-zinc-100"
                         >
                           {availableModelChoices.map((choice) => {
                             const isSelected = resolvedSelectValue === choice.value;
