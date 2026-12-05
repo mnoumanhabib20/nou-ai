@@ -49,6 +49,7 @@ import {
 import type { QuotaTelemetry } from '../utils/quotaDisplay';
 import {
   deleteChatFromFirestore,
+  loadChatFromFirestore,
   loadUserChatsFromFirestore,
   loadWorkspaceKeyringFromFirestore,
   saveChatToFirestore,
@@ -60,6 +61,10 @@ import {
   normalizeChatRenameTitle,
   type SyncedChatWithMeta,
 } from '../utils/chatSyncHelpers';
+import {
+  editUserMessageWithBranch,
+  switchUserMessageBranch,
+} from '../utils/messageBranching';
 
 const STORAGE_KEYS = {
   CHATS: 'nou_ai_chats_v1',
@@ -374,6 +379,8 @@ interface WorkspaceState {
   setChatGenerationParams: (chatId: string, params: Partial<GenerationParams>) => void;
   forkChatAtMessage: (chatId: string, messageId: string) => string;
   truncateChatFromMessage: (chatId: string, messageId: string) => ChatMessage[];
+  editMessageBranch: (chatId: string, messageId: string, newContent: string) => ChatMessage[];
+  switchMessageBranch: (chatId: string, messageId: string, targetIndex: number) => void;
   updateChatDriveBackup: (chatId: string, fileId: string, link: string) => void;
 
   appendMessage: (chatId: string, message: ChatMessage) => void;
@@ -556,6 +563,16 @@ function scheduleFirestoreChatSync(
   const uid = current.user.uid;
   const chat = current.chats.find((c) => c.id === chatId);
   if (!chat || (chat.messages.length === 0 && !chat.pinned)) return;
+  const lastMsg = chat.messages[chat.messages.length - 1];
+  if (
+    current.isStreaming &&
+    lastMsg?.role === 'assistant' &&
+    !lastMsg.content &&
+    !(lastMsg.generatedMedia && lastMsg.generatedMedia.length > 0) &&
+    !lastMsg.isError
+  ) {
+    return;
+  }
 
   const existingTimer = firestoreChatSyncTimers.get(chatId);
   if (existingTimer) {
@@ -579,6 +596,30 @@ function scheduleFirestoreChatSync(
     void saveChatToFirestore(uid, latestChat).catch(() => {});
   }, 800);
   firestoreChatSyncTimers.set(chatId, timer);
+}
+
+function flushPendingFirestoreChatSyncs(): void {
+  if (firestoreChatSyncTimers.size === 0) return;
+  const latest = useWorkspaceStore.getState();
+  if (latest.suppressCloudPush || !latest.user || latest.user.isGuest) return;
+  const uid = latest.user.uid;
+  for (const [chatId, timer] of Array.from(firestoreChatSyncTimers.entries())) {
+    clearTimeout(timer);
+    firestoreChatSyncTimers.delete(chatId);
+    const chat = latest.chats.find((c) => c.id === chatId);
+    if (chat && (chat.messages.length > 0 || chat.pinned)) {
+      void saveChatToFirestore(uid, chat).catch(() => {});
+    }
+  }
+}
+
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  window.addEventListener('pagehide', flushPendingFirestoreChatSyncs);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushPendingFirestoreChatSyncs();
+    }
+  });
 }
 
 function mergeInstructionsById(
@@ -966,6 +1007,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     } else {
       syncBrowserChatHash({ kind: 'new-chat' });
     }
+
+    const user = get().user;
+    if (user && !user.isGuest && (!selected || selected.messages.length <= 1)) {
+      void loadChatFromFirestore(user.uid, chatId)
+        .then((remoteChat) => {
+          if (remoteChat) {
+            get().applyRemoteFirestoreChats([remoteChat], { isAuthoritativeSnapshot: false });
+          }
+        })
+        .catch(() => {});
+    }
   },
 
   deleteChat: (chatId) => {
@@ -1130,6 +1182,120 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({ chats });
     scheduleFirestoreChatSync(get, chatId, true);
     return remainingBefore;
+  },
+
+  editMessageBranch: (chatId, messageId, newContent) => {
+    const targetChat = get().chats.find((c) => c.id === chatId);
+    if (!targetChat) return [];
+
+    const trimmed = newContent.trim();
+    if (!trimmed) return targetChat.messages;
+
+    const learnedChanges = get().learnInstructionsFromChat(trimmed, {
+      chatId: targetChat.id,
+      chatTitle: targetChat.title,
+    });
+
+    const { updatedMessages, historyForModel, didChange } = editUserMessageWithBranch({
+      messages: targetChat.messages,
+      messageId,
+      newContent: trimmed,
+      learnedMemoryChanges: learnedChanges.length > 0 ? learnedChanges : undefined,
+    });
+    if (!didChange) return targetChat.messages;
+
+    const chats = get().chats.map((c) =>
+      c.id === chatId
+        ? {
+            ...c,
+            updatedAt: Date.now(),
+            messages: updatedMessages,
+          }
+        : c
+    );
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    set({ chats, activeArtifactId: null });
+    scheduleFirestoreChatSync(get, chatId, true);
+    return historyForModel;
+  },
+
+  switchMessageBranch: (chatId, messageId, targetIndex) => {
+    const targetChat = get().chats.find((c) => c.id === chatId);
+    if (!targetChat) return;
+
+    const { updatedMessages, didSwitch } = switchUserMessageBranch({
+      messages: targetChat.messages,
+      messageId,
+      targetIndex,
+    });
+    if (!didSwitch) return;
+
+    let nextArtifacts = get().artifacts;
+    let artifactsChanged = false;
+    for (const msg of updatedMessages) {
+      if (msg.role !== 'assistant' || !msg.content) continue;
+      if (msg.content.includes('```') || msg.content.includes('| ---')) {
+        const candidates = detectArtifactsFromContent(msg.content);
+        for (const cand of candidates) {
+          const artId = `art-${msg.id}-${cand.key}`;
+          if (!nextArtifacts[artId]) {
+            if (!artifactsChanged) {
+              nextArtifacts = { ...nextArtifacts };
+              artifactsChanged = true;
+            }
+            nextArtifacts[artId] = {
+              id: artId,
+              chatId,
+              messageId: msg.id,
+              title: cand.title,
+              kind: cand.kind,
+              language: cand.language,
+              versions: [
+                {
+                  version: 1,
+                  title: cand.title,
+                  kind: cand.kind,
+                  language: cand.language,
+                  content: cand.content,
+                  tableData: cand.tableData,
+                  createdAt: msg.createdAt || Date.now(),
+                },
+              ],
+              activeVersion: 1,
+            };
+          }
+        }
+      }
+    }
+
+    const branchArtifactIds = new Set(updatedMessages.flatMap((m) => m.artifactIds ?? []));
+    const matchingArtifacts = Object.values(nextArtifacts).filter(
+      (a) => a.chatId === chatId && (branchArtifactIds.size === 0 || branchArtifactIds.has(a.id))
+    );
+
+    const chats = get().chats.map((c) =>
+      c.id === chatId
+        ? {
+            ...c,
+            updatedAt: Date.now(),
+            messages: updatedMessages,
+          }
+        : c
+    );
+
+    if (artifactsChanged) {
+      safeWriteJson(STORAGE_KEYS.ARTIFACTS, nextArtifacts);
+    }
+    safeWriteJson(STORAGE_KEYS.CHATS, chats);
+    set({
+      chats,
+      ...(artifactsChanged ? { artifacts: nextArtifacts } : {}),
+      activeArtifactId:
+        matchingArtifacts.length > 0
+          ? matchingArtifacts[matchingArtifacts.length - 1].id
+          : null,
+    });
+    scheduleFirestoreChatSync(get, chatId, true);
   },
 
   updateChatDriveBackup: (chatId, fileId, link) => {
@@ -2372,7 +2538,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           }
         }
 
-        // Push local non-empty/pinned chats that are not yet synced or are newer locally
+        // Fallback direct lookup if a deep-linked chat wasn't resolved or only has <= 1 message
+        const unresolvedId =
+          get().pendingRouteChatId ??
+          (() => {
+            const active = get().chats.find((c) => c.id === get().activeChatId);
+            return active && active.messages.length === 1 ? active.id : null;
+          })();
+        if (unresolvedId) {
+          const directChat = await loadChatFromFirestore(profile.uid, unresolvedId).catch(() => null);
+          if (directChat) {
+            get().applyRemoteFirestoreChats([directChat], { isAuthoritativeSnapshot: false });
+          }
+        }
+
+        // Push local non-empty/pinned chats that are not yet synced or are strictly newer without losing messages
         const remoteById = new Map(remoteChats.map((rc) => [rc.id, rc]));
         for (const c of get().chats) {
           if (c.messages.length === 0 && !c.pinned) continue;
@@ -2380,7 +2560,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           const remoteStamp = remoteMatch
             ? Math.max(remoteMatch.clientUpdatedAt ?? 0, remoteMatch.updatedAt ?? 0)
             : -1;
-          if (!remoteMatch || (c.updatedAt ?? 0) > remoteStamp) {
+          if (
+            !remoteMatch ||
+            ((c.updatedAt ?? 0) > remoteStamp &&
+              (c.messages.length >= remoteMatch.messages.length || remoteMatch.messages.length <= 1))
+          ) {
             void saveChatToFirestore(profile.uid, c).catch(() => {});
           }
         }

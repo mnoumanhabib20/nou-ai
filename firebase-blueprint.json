@@ -127,7 +127,8 @@
           "type": "object"
         },
         "messages": {
-          "type": "array"
+          "type": "array",
+          "description": "Ordered chat messages, including optional saved edit branches (branches / activeBranchIndex) on user turns."
         },
         "clientUpdatedAt": {
           "type": "number"

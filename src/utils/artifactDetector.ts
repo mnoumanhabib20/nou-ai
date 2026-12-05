@@ -158,6 +158,17 @@ export function detectArtifactsFromContent(
 
     if (!code) continue;
 
+    if (
+      rawLang === 'prompt' ||
+      rawLang === 'prompt-text' ||
+      rawLang === 'system-prompt' ||
+      rawLang === 'image-prompt' ||
+      rawLang === 'video-prompt'
+    ) {
+      blockIndex++;
+      continue;
+    }
+
     if (rawLang === 'html' || (code.startsWith('<!DOCTYPE') || code.startsWith('<html'))) {
       candidates.push({
         key: `code-${blockIndex}-${rawLang}`,

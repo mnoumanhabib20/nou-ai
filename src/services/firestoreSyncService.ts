@@ -282,9 +282,12 @@ function sanitizeKeyringForWrite(
   });
 }
 
-function sanitizeChatMessageForFirestore(msg: ChatMessage): ChatMessage {
-  const MAX_DATA_URL_CHARS = 120_000;
-  const MAX_EXTRACTED_CHARS = 10_000;
+function sanitizeChatMessageForFirestore(
+  msg: ChatMessage,
+  options?: { stripBinary?: boolean; includeBranches?: boolean }
+): ChatMessage {
+  const MAX_DATA_URL_CHARS = options?.stripBinary ? 0 : 100_000;
+  const MAX_EXTRACTED_CHARS = options?.stripBinary ? 3_000 : 10_000;
 
   const cleanAttachments = msg.attachments?.map((att) =>
     stripUndefinedDeep({
@@ -306,11 +309,32 @@ function sanitizeChatMessageForFirestore(msg: ChatMessage): ChatMessage {
     })
   );
 
+  const includeBranches = options?.includeBranches !== false;
+  const cleanBranches =
+    includeBranches && Array.isArray(msg.branches) && msg.branches.length > 0
+      ? msg.branches.slice(-8).map((b) =>
+          stripUndefinedDeep({
+            id: String(b.id || `branch-${Date.now()}`),
+            userContent: String(b.userContent || '').slice(0, 40_000),
+            createdAt: typeof b.createdAt === 'number' ? b.createdAt : Date.now(),
+            downstreamMessages: (b.downstreamMessages || [])
+              .slice(0, 40)
+              .map((dm) =>
+                sanitizeChatMessageForFirestore(dm, {
+                  stripBinary: true,
+                  includeBranches: false,
+                })
+              ),
+          })
+        )
+      : undefined;
+
   return stripUndefinedDeep({
     ...msg,
     content: (msg.content || '').slice(0, 100_000),
     ...(cleanAttachments ? { attachments: cleanAttachments } : {}),
     ...(cleanMedia ? { generatedMedia: cleanMedia } : {}),
+    ...(cleanBranches ? { branches: cleanBranches } : {}),
   });
 }
 
@@ -322,9 +346,41 @@ function sanitizeChatForWrite(uid: string, chat: ChatSession) {
     ? chat.thinkingLevel
     : 'low';
   const safeMode = truncateUtf8Safe(chat.selectedMode || 'auto', 128) || 'auto';
-  const safeMessages = (chat.messages || [])
-    .slice(-250)
-    .map(sanitizeChatMessageForFirestore);
+
+  const rawMessages = (chat.messages || []).slice(-250);
+  let safeMessages = rawMessages.map((m) => sanitizeChatMessageForFirestore(m));
+
+  // Enforce safe < 750 KB UTF-8 footprint so Firestore 1 MB document cap never rejects chat content
+  const FIRESTORE_SAFE_UTF8_BYTES = 750_000;
+  const encoder = new TextEncoder();
+  const utf8ByteLen = (val: unknown) => encoder.encode(JSON.stringify(val)).length;
+
+  if (utf8ByteLen(safeMessages) > FIRESTORE_SAFE_UTF8_BYTES) {
+    safeMessages = rawMessages.map((m, idx) =>
+      sanitizeChatMessageForFirestore(m, {
+        stripBinary: idx < rawMessages.length - 1,
+        includeBranches: true,
+      })
+    );
+  }
+  if (utf8ByteLen(safeMessages) > FIRESTORE_SAFE_UTF8_BYTES) {
+    safeMessages = rawMessages.map((m) =>
+      sanitizeChatMessageForFirestore(m, {
+        stripBinary: true,
+        includeBranches: false,
+      })
+    );
+  }
+  if (utf8ByteLen(safeMessages) > FIRESTORE_SAFE_UTF8_BYTES && safeMessages.length > 2) {
+    safeMessages = safeMessages.map((m, idx) =>
+      idx < safeMessages.length - 2 && m.content.length > 8_000
+        ? { ...m, content: `${m.content.slice(0, 8_000)}\n...(truncated for cloud sync)` }
+        : m
+    );
+  }
+  while (utf8ByteLen(safeMessages) > FIRESTORE_SAFE_UTF8_BYTES && safeMessages.length > 2) {
+    safeMessages = safeMessages.slice(1);
+  }
 
   const genParams = chat.generationParams
     ? stripUndefinedDeep({
@@ -581,9 +637,11 @@ function mapChatDocs(
     const raw = d.data();
     const chatId = typeof raw.id === 'string' ? raw.id : d.id;
     knownChatDocKeys.add(`${uid}:${chatId}`);
-    const clientUpdated =
-      typeof raw.clientUpdatedAt === 'number' ? raw.clientUpdatedAt : Date.now();
-    const serverUpdated = toEpochMs(raw.updatedAt, clientUpdated);
+    const hasClientUpdated =
+      typeof raw.clientUpdatedAt === 'number' && raw.clientUpdatedAt > 0;
+    const clientUpdated = hasClientUpdated ? (raw.clientUpdatedAt as number) : 0;
+    const serverUpdated = toEpochMs(raw.updatedAt, clientUpdated || Date.now());
+    const resolvedUpdated = hasClientUpdated ? clientUpdated : serverUpdated;
     list.push({
       id: chatId,
       title: typeof raw.title === 'string' ? raw.title : 'New Conversation',
@@ -599,13 +657,31 @@ function mapChatDocs(
       generationParams: raw.generationParams as ChatSession['generationParams'],
       messages: Array.isArray(raw.messages) ? (raw.messages as ChatMessage[]) : [],
       draft: '',
-      createdAt: toEpochMs(raw.createdAt, clientUpdated),
-      updatedAt: Math.max(clientUpdated, serverUpdated),
-      clientUpdatedAt: clientUpdated,
+      createdAt: toEpochMs(raw.createdAt, resolvedUpdated),
+      updatedAt: resolvedUpdated,
+      clientUpdatedAt: hasClientUpdated ? clientUpdated : serverUpdated,
     });
   }
   list.sort((a, b) => b.updatedAt - a.updatedAt);
   return list;
+}
+
+export async function loadChatFromFirestore(
+  uid: string,
+  chatId: string
+): Promise<SyncedChatWithMeta | null> {
+  if (!db || !isVerifiedOwner(uid) || !VALID_ID_REGEX.test(chatId)) return null;
+  const path = `users/${uid}/chats/${chatId}`;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid, 'chats', chatId));
+    if (!snap.exists()) return null;
+    const mapped = mapChatDocs(uid, [
+      { id: snap.id, data: () => snap.data() as Record<string, unknown> },
+    ]);
+    return mapped[0] ?? null;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
 }
 
 export async function loadUserChatsFromFirestore(uid: string): Promise<SyncedChatWithMeta[]> {

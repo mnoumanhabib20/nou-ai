@@ -82,6 +82,14 @@ import {
   stripUndefinedDeep,
   truncateUtf8Safe,
 } from './chatSyncHelpers.ts';
+import {
+  editUserMessageWithBranch,
+  switchUserMessageBranch,
+} from './messageBranching.ts';
+import {
+  isPromptLanguageTag,
+  preprocessPromptBlocks,
+} from './promptBlockFormatter.ts';
 import type { ArtifactVersion, ChatMessage, ChatSession, CustomInstructionItem } from '../types/index.ts';
 
 test('estimateTokens estimates ~4 chars per token', () => {
@@ -1055,5 +1063,119 @@ test('chatSyncHelpers preserve Firestore sentinel instances, bound UTF-8 titles,
   assert.ok(
     new TextEncoder().encode(normalizeChatRenameTitle('Old', '🚀'.repeat(100))).length <= 180
   );
+
+  // Shorter remote snapshot [U1] with equal/stale timestamp must NEVER overwrite populated [U1, A1] local chat
+  const localComplete = mkChat('chat-race', 5000, 2);
+  const remoteTruncated = { ...mkChat('chat-race', 5000, 1), clientUpdatedAt: 5000 };
+  const raceResult = mergeSyncedChats({
+    localChats: [localComplete],
+    remoteChats: [remoteTruncated],
+    previousCloudIds: new Set(['chat-race']),
+    isAuthoritativeSnapshot: true,
+    activeChatId: 'chat-race',
+  });
+  assert.equal(raceResult.mergedList.find((c) => c.id === 'chat-race')?.messages.length, 2);
 });
+
+test('messageBranching preserves saved versions, restores downstream replies on switch, and supports multiple edits', () => {
+  const initialMessages: ChatMessage[] = [
+    { id: 'u1', role: 'user', content: 'Explain gravity in 2 lines', createdAt: 100 },
+    { id: 'a1', role: 'assistant', content: 'Gravity pulls masses together.', createdAt: 101 },
+    { id: 'u2', role: 'user', content: 'Give an example', createdAt: 102 },
+    { id: 'a2', role: 'assistant', content: 'An apple falling from a tree.', createdAt: 103 },
+  ];
+
+  // Edit u1 -> creates v2, saves v1 + its 3 downstream messages
+  const editRes1 = editUserMessageWithBranch({
+    messages: initialMessages,
+    messageId: 'u1',
+    newContent: 'Explain quantum tunneling simply',
+    now: 200,
+  });
+  assert.equal(editRes1.didChange, true);
+  assert.equal(editRes1.updatedMessages.length, 1);
+  assert.equal(editRes1.updatedMessages[0].content, 'Explain quantum tunneling simply');
+  assert.equal(editRes1.updatedMessages[0].activeBranchIndex, 1);
+  assert.equal(editRes1.updatedMessages[0].branches?.length, 2);
+  assert.equal(editRes1.updatedMessages[0].branches?.[0].userContent, 'Explain gravity in 2 lines');
+  assert.equal(editRes1.updatedMessages[0].branches?.[0].downstreamMessages.length, 3);
+
+  // Append assistant reply on v2
+  const afterV2Reply: ChatMessage[] = [
+    ...editRes1.updatedMessages,
+    { id: 'a1-v2', role: 'assistant', content: 'Particles cross barriers probabilistically.', createdAt: 201 },
+  ];
+
+  // Switch back to v1 -> saves v2's reply and restores v1 prompt + all 3 downstream messages
+  const switchToV1 = switchUserMessageBranch({
+    messages: afterV2Reply,
+    messageId: 'u1',
+    targetIndex: 0,
+  });
+  assert.equal(switchToV1.didSwitch, true);
+  assert.equal(switchToV1.updatedMessages.length, 4);
+  assert.equal(switchToV1.updatedMessages[0].content, 'Explain gravity in 2 lines');
+  assert.equal(switchToV1.updatedMessages[0].activeBranchIndex, 0);
+  assert.equal(switchToV1.updatedMessages[1].content, 'Gravity pulls masses together.');
+  assert.equal(switchToV1.updatedMessages[3].content, 'An apple falling from a tree.');
+  assert.equal(
+    switchToV1.updatedMessages[0].branches?.[1].downstreamMessages[0].content,
+    'Particles cross barriers probabilistically.'
+  );
+
+  // Switch forward to v2 -> restores v2 prompt & reply cleanly
+  const switchToV2 = switchUserMessageBranch({
+    messages: switchToV1.updatedMessages,
+    messageId: 'u1',
+    targetIndex: 1,
+  });
+  assert.equal(switchToV2.didSwitch, true);
+  assert.equal(switchToV2.updatedMessages.length, 2);
+  assert.equal(switchToV2.updatedMessages[0].content, 'Explain quantum tunneling simply');
+  assert.equal(switchToV2.updatedMessages[1].content, 'Particles cross barriers probabilistically.');
+
+  // Edit again from v1 to create v3 without clobbering v1 or v2
+  const editToV3 = editUserMessageWithBranch({
+    messages: switchToV1.updatedMessages,
+    messageId: 'u1',
+    newContent: 'Explain thermodynamics laws',
+    now: 300,
+  });
+  assert.equal(editToV3.didChange, true);
+  assert.equal(editToV3.updatedMessages[0].branches?.length, 3);
+  assert.equal(editToV3.updatedMessages[0].activeBranchIndex, 2);
+  assert.equal(editToV3.updatedMessages[0].branches?.[0].downstreamMessages.length, 3);
+  assert.equal(editToV3.updatedMessages[0].branches?.[1].downstreamMessages.length, 1);
+});
+
+test('promptBlockFormatter promotes prompt sections into prompt cards while leaving normal code & callouts intact', () => {
+  assert.equal(isPromptLanguageTag('prompt'), true);
+  assert.equal(isPromptLanguageTag('image-prompt'), true);
+  assert.equal(isPromptLanguageTag('system-prompt'), true);
+  assert.equal(isPromptLanguageTag('typescript'), false);
+
+  const quotedPrompt = `**Image Prompt:**\n> A cinematic wide shot of a misty mountain lake at dawn, golden light.`;
+  const formattedQuoted = preprocessPromptBlocks(quotedPrompt);
+  assert.ok(formattedQuoted.includes('```prompt\nA cinematic wide shot of a misty mountain lake at dawn, golden light.\n```'));
+
+  const labeledFencePrompt = `### Video Prompt\n\`\`\`text\nSlow drone pan over neon Kyoto streets in rain, 4k.\n\`\`\``;
+  const formattedLabeledFence = preprocessPromptBlocks(labeledFencePrompt);
+  assert.ok(formattedLabeledFence.includes('```prompt\nSlow drone pan over neon Kyoto streets in rain, 4k.\n```'));
+
+  const inlinePrompt = `**Image Prompt:** "Minimalist isometric studio desk with soft morning shadows, ultra crisp editorial lighting."`;
+  const formattedInline = preprocessPromptBlocks(inlinePrompt);
+  assert.ok(formattedInline.includes('```prompt\nMinimalist isometric studio desk with soft morning shadows, ultra crisp editorial lighting.\n```'));
+
+  // Non-prompt callouts and regular code blocks must NOT be turned into prompt cards
+  const watchOutCallout = `> **Watch Out:** Remember to handle null pointers cleanly.`;
+  assert.equal(preprocessPromptBlocks(watchOutCallout), watchOutCallout);
+
+  const normalCode = `Here is a helper:\n\`\`\`ts\nexport const sum = (a: number, b: number) => a + b;\n\`\`\``;
+  assert.equal(preprocessPromptBlocks(normalCode), normalCode);
+
+  // Prompt blocks should NOT spawn right-side code artifacts
+  const promptResponse = `Here is your prompt:\n\`\`\`prompt\nUltra-detailed architectural render of a glass cabin in cedar forest, natural daylight, 35mm lens.\n\`\`\``;
+  assert.equal(detectArtifactsFromContent(promptResponse).length, 0);
+});
+
 

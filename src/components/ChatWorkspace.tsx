@@ -9,6 +9,7 @@ import {
   Check,
   CheckSquare,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   ClipboardCheck,
   Command,
@@ -32,6 +33,7 @@ import {
   MessageSquare,
   PanelLeftOpen,
   PanelRightOpen,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -169,6 +171,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const setChatGenerationParams = useWorkspaceStore((s) => s.setChatGenerationParams);
   const forkChatAtMessage = useWorkspaceStore((s) => s.forkChatAtMessage);
   const truncateChatFromMessage = useWorkspaceStore((s) => s.truncateChatFromMessage);
+  const editMessageBranch = useWorkspaceStore((s) => s.editMessageBranch);
+  const switchMessageBranch = useWorkspaceStore((s) => s.switchMessageBranch);
   const appendMessage = useWorkspaceStore((s) => s.appendMessage);
   const updateMessageContent = useWorkspaceStore((s) => s.updateMessageContent);
   const syncArtifactsFromMessage = useWorkspaceStore((s) => s.syncArtifactsFromMessage);
@@ -239,6 +243,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [expandedFailoverIds, setExpandedFailoverIds] = useState<Record<string, boolean>>({});
   const [expandedMemoryIds, setExpandedMemoryIds] = useState<Record<string, boolean>>({});
   const [mobileViewportHeight, setMobileViewportHeight] = useState<number | null>(null);
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editMsgDraft, setEditMsgDraft] = useState('');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -300,6 +306,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   useEffect(() => {
     setActiveRightQuiz(null);
     setQuizResultsByTitle({});
+    setEditingMsgId(null);
+    setEditMsgDraft('');
   }, [activeChat.id]);
 
   useEffect(() => {
@@ -683,6 +691,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     if (effectiveToolId === 'create-image') {
       const controller = new AbortController();
       abortControllerRef.current = controller;
+      setIsStreaming(true);
       appendMessage(activeChat.id, {
         id: assistantId,
         role: 'assistant',
@@ -690,7 +699,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         createdAt: Date.now() + 1,
         toolModeUsed: effectiveToolId,
       });
-      setIsStreaming(true);
       try {
         const selection = parseSelectionMode(activeChat.selectedMode);
         const isLockedMode = selection.kind !== 'auto';
@@ -902,6 +910,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     if (effectiveToolId === 'create-video') {
       const controller = new AbortController();
       abortControllerRef.current = controller;
+      setIsStreaming(true);
       appendMessage(activeChat.id, {
         id: assistantId,
         role: 'assistant',
@@ -909,7 +918,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         createdAt: Date.now() + 1,
         toolModeUsed: effectiveToolId,
       });
-      setIsStreaming(true);
       try {
         const res = await generateWorkspaceVideo({
           prompt: lastUserText,
@@ -1001,8 +1009,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       toolModeUsed: effectiveToolId,
     };
 
-    appendMessage(activeChat.id, placeholderAssistant);
     setIsStreaming(true);
+    appendMessage(activeChat.id, placeholderAssistant);
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -1250,6 +1258,25 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     const historyBefore = truncateChatFromMessage(activeChat.id, assistantMessageId);
     if (historyBefore.length === 0) return;
     await runStreamForHistory(historyBefore);
+  };
+
+  const handleSaveEditedUserMessage = async (messageId: string) => {
+    if (isStreaming) return;
+    const trimmed = editMsgDraft.trim();
+    if (!trimmed) return;
+    if (!hasAnyConfiguredKey) {
+      setUploadError(
+        'Guest Mode protects the host API key. Click "Connect API Key / Link" to add your own provider link + key, or sign in with Google.'
+      );
+      setApiKeyModalOpen(true);
+      return;
+    }
+    const historyForModel = editMessageBranch(activeChat.id, messageId, trimmed);
+    setEditingMsgId(null);
+    setEditMsgDraft('');
+    if (historyForModel.length > 0) {
+      await runStreamForHistory(historyForModel);
+    }
   };
 
   const handleCopyMessage = async (msgId: string, content: string) => {
@@ -1559,48 +1586,184 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     >
                       {isUser ? (
                         <>
-                        <div className="max-w-[92%] sm:max-w-[85%] rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-800/80 px-3.5 py-2.5 sm:px-4 sm:py-3 text-[14px] sm:text-[15px] leading-relaxed text-zinc-900 dark:text-zinc-100 space-y-2.5 break-words overflow-hidden">
-                          {msg.attachments && msg.attachments.length > 0 && (
-                            <div className="flex flex-wrap gap-2">
-                              {msg.attachments.map((att) => (
-                                <div
-                                  key={att.id}
-                                  className="flex items-center gap-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs"
-                                >
-                                  {att.kind === 'image' && att.base64Data ? (
-                                    <img
-                                      src={att.base64Data}
-                                      alt={att.name}
-                                      className="h-7 w-7 rounded object-cover"
-                                    />
-                                  ) : att.kind === 'data' ? (
-                                    <FileSpreadsheet className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                                  ) : att.kind === 'code' ? (
-                                    <FileCode className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-                                  ) : (
-                                    <FileText className="h-4 w-4 text-zinc-500" />
-                                  )}
-                                  <span className="max-w-[140px] truncate font-medium">
-                                    {att.name}
-                                  </span>
-                                  {att.driveWebViewLink && (
-                                    <a
-                                      href={att.driveWebViewLink}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      aria-label={`Open ${att.name} in Google Drive`}
-                                      className="text-emerald-600 dark:text-emerald-400 hover:underline inline-flex items-center gap-0.5"
-                                    >
-                                      <Check className="h-3 w-3" />
-                                      <ExternalLink className="h-3 w-3" />
-                                    </a>
-                                  )}
-                                </div>
-                              ))}
+                        {editingMsgId === msg.id ? (
+                          <div className="w-full max-w-[92%] sm:max-w-[85%] rounded-2xl border border-blue-600 bg-white dark:bg-zinc-900 p-3 shadow-sm space-y-2.5">
+                            <label htmlFor={`edit-msg-${msg.id}`} className="sr-only">
+                              Edit message
+                            </label>
+                            <textarea
+                              id={`edit-msg-${msg.id}`}
+                              autoFocus
+                              rows={3}
+                              value={editMsgDraft}
+                              onChange={(e) => setEditMsgDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && !e.shiftKey) {
+                                  e.preventDefault();
+                                  void handleSaveEditedUserMessage(msg.id);
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  setEditingMsgId(null);
+                                  setEditMsgDraft('');
+                                }
+                              }}
+                              className="w-full resize-y rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950/60 px-3 py-2 text-base sm:text-sm leading-relaxed text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                            />
+                            <div className="flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingMsgId(null);
+                                  setEditMsgDraft('');
+                                }}
+                                className="rounded-lg border border-zinc-200 dark:border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!editMsgDraft.trim() || isStreaming}
+                                onClick={() => void handleSaveEditedUserMessage(msg.id)}
+                                className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40 transition-colors"
+                              >
+                                Save &amp; Send
+                              </button>
                             </div>
-                          )}
-                          <p className="whitespace-pre-wrap break-words">{msg.content}</p>
-                        </div>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="max-w-[92%] sm:max-w-[85%] rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-800/80 px-3.5 py-2.5 sm:px-4 sm:py-3 text-[14px] sm:text-[15px] leading-relaxed text-zinc-900 dark:text-zinc-100 space-y-2.5 break-words overflow-hidden">
+                              {msg.attachments && msg.attachments.length > 0 && (
+                                <div className="flex flex-wrap gap-2">
+                                  {msg.attachments.map((att) => (
+                                    <div
+                                      key={att.id}
+                                      className="flex items-center gap-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs"
+                                    >
+                                      {att.kind === 'image' && att.base64Data ? (
+                                        <img
+                                          src={att.base64Data}
+                                          alt={att.name}
+                                          className="h-7 w-7 rounded object-cover"
+                                        />
+                                      ) : att.kind === 'data' ? (
+                                        <FileSpreadsheet className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                                      ) : att.kind === 'code' ? (
+                                        <FileCode className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                                      ) : (
+                                        <FileText className="h-4 w-4 text-zinc-500" />
+                                      )}
+                                      <span className="max-w-[140px] truncate font-medium">
+                                        {att.name}
+                                      </span>
+                                      {att.driveWebViewLink && (
+                                        <a
+                                          href={att.driveWebViewLink}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          aria-label={`Open ${att.name} in Google Drive`}
+                                          className="text-emerald-600 dark:text-emerald-400 hover:underline inline-flex items-center gap-0.5"
+                                        >
+                                          <Check className="h-3 w-3" />
+                                          <ExternalLink className="h-3 w-3" />
+                                        </a>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                              <p className="whitespace-pre-wrap break-words">{msg.content}</p>
+                            </div>
+
+                            {/* User Message Actions & Saved Version Switcher (< 1 / 2 >) */}
+                            {(() => {
+                              const totalVersions = msg.branches?.length ?? 1;
+                              const activeVersionIdx = Math.min(
+                                Math.max(0, msg.activeBranchIndex ?? totalVersions - 1),
+                                totalVersions - 1
+                              );
+                              return (
+                                <div className="mt-1 flex flex-wrap items-center justify-end gap-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                                  {totalVersions > 1 && (
+                                    <div className="inline-flex items-center gap-0.5 mr-1 rounded-md px-1 py-0.5">
+                                      <button
+                                        type="button"
+                                        disabled={isStreaming || activeVersionIdx <= 0}
+                                        onClick={() =>
+                                          switchMessageBranch(
+                                            activeChat.id,
+                                            msg.id,
+                                            activeVersionIdx - 1
+                                          )
+                                        }
+                                        aria-label="Previous message version"
+                                        className="rounded p-0.5 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-35 transition-colors"
+                                      >
+                                        <ChevronLeft className="h-3.5 w-3.5" />
+                                      </button>
+                                      <span
+                                        data-branch-indicator={msg.id}
+                                        className="px-1 font-medium tabular-nums text-zinc-600 dark:text-zinc-300"
+                                      >
+                                        {activeVersionIdx + 1} / {totalVersions}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        disabled={
+                                          isStreaming || activeVersionIdx >= totalVersions - 1
+                                        }
+                                        onClick={() =>
+                                          switchMessageBranch(
+                                            activeChat.id,
+                                            msg.id,
+                                            activeVersionIdx + 1
+                                          )
+                                        }
+                                        aria-label="Next message version"
+                                        className="rounded p-0.5 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-35 transition-colors"
+                                      >
+                                        <ChevronRight className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleCopyMessage(msg.id, msg.content)}
+                                    aria-label="Copy message"
+                                    className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+                                  >
+                                    {copiedMsgId === msg.id ? (
+                                      <>
+                                        <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                                        <span>Copied</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="h-3 w-3" />
+                                        <span>Copy</span>
+                                      </>
+                                    )}
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    disabled={isStreaming}
+                                    onClick={() => {
+                                      setEditingMsgId(msg.id);
+                                      setEditMsgDraft(msg.content);
+                                    }}
+                                    aria-label="Edit message"
+                                    className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-40 transition-colors"
+                                  >
+                                    <Pencil className="h-3 w-3" />
+                                    <span>Edit</span>
+                                  </button>
+                                </div>
+                              );
+                            })()}
+                          </>
+                        )}
                         {msg.learnedMemoryChanges && msg.learnedMemoryChanges.length > 0 && (() => {
                           const isMemoryExpanded = Boolean(expandedMemoryIds[msg.id]);
                           const firstChange = msg.learnedMemoryChanges[0];
@@ -1771,6 +1934,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                                     : msg.content
                                 }
                                 onOpenArtifactByCode={handleOpenArtifactByCode}
+                                onUsePrompt={(promptText) => {
+                                  updateChatDraft(activeChat.id, promptText);
+                                  textareaRef.current?.focus();
+                                }}
                               />
                             </div>
                           ) : msg.id === activeStreamingMessageId ? (

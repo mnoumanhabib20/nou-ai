@@ -105,7 +105,10 @@ export function mergeSyncedChats(params: {
 
   for (const rc of remoteChats) {
     const { clientUpdatedAt, ...cleanRemote } = rc;
-    const remoteStamp = Math.max(clientUpdatedAt ?? 0, cleanRemote.updatedAt ?? 0);
+    const remoteStamp =
+      typeof clientUpdatedAt === 'number' && clientUpdatedAt > 0
+        ? clientUpdatedAt
+        : cleanRemote.updatedAt ?? 0;
     const existing = mergedById.get(cleanRemote.id);
 
     if (!existing) {
@@ -121,10 +124,15 @@ export function mergeSyncedChats(params: {
     }
 
     const localStamp = existing.updatedAt ?? 0;
+    const remoteHasContent = cleanRemote.messages.length > 0;
+    const localHasMoreMessages = existing.messages.length > cleanRemote.messages.length;
     const useRemote =
-      remoteStamp > localStamp ||
+      (remoteStamp > localStamp && (remoteHasContent || existing.messages.length === 0)) ||
       (remoteStamp === localStamp && cleanRemote.messages.length >= existing.messages.length) ||
-      (cleanRemote.messages.length > existing.messages.length && existing.messages.length === 0);
+      (cleanRemote.messages.length > existing.messages.length &&
+        !localHasMoreMessages &&
+        existing.messages.length === 0) ||
+      (cleanRemote.messages.length > existing.messages.length && remoteStamp >= localStamp);
 
     if (useRemote) {
       mergedById.set(cleanRemote.id, {

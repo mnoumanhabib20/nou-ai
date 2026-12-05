@@ -227,6 +227,13 @@ export interface FailoverNotice {
   reason: string;
 }
 
+export interface MessageBranch {
+  id: string;
+  userContent: string;
+  createdAt: number;
+  downstreamMessages: ChatMessage[];
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -254,6 +261,8 @@ export interface ChatMessage {
     text: string;
     action: 'added' | 'updated' | 'removed';
   }>;
+  branches?: MessageBranch[];
+  activeBranchIndex?: number;
   isError?: boolean;
 }
 
